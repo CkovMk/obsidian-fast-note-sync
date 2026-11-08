@@ -75,6 +75,7 @@ const requireStub = (id) => {
     case "../../i18n/lang":
       return { $: (key) => key };
     default:
+      if (id === '../utils/fork_build') return { FORK_BUILD: 'test' };
       throw new Error(`Unexpected require: ${id}`);
   }
 };
