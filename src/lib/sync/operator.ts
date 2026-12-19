@@ -47,13 +47,21 @@ function confirmOfflineTombstoneUpload(plugin: FastSync, uploadCount: number): P
 
 
 export const startupSync = (plugin: FastSync): void => {
-  void handleSync(plugin, plugin.localStorageManager.getMetadata("isInitSync") as boolean);
+  if (plugin.fileHashManager?.wasExplicitlyRecovered?.() && plugin.fileHashManager.requiresFullSync()) {
+    showSyncNotice($("ui.hash_recovery.manual_full"));
+    return;
+  }
+  void handleSync(plugin, plugin.localStorageManager.getMetadata("isInitSync") === true);
 };
 export const startupFullSync = async (plugin: FastSync) => {
   void handleSync(plugin, false);
 };
 
 export const resetSettingSyncTime = async (plugin: FastSync, silent = false) => {
+  if (plugin.fileHashManager?.isReady?.() === false) {
+    showSyncNotice($(plugin.fileHashManager.hasRemoteChanged() ? "ui.hash_recovery.remote_changed" : "ui.hash_recovery.required"));
+    return false;
+  }
   plugin.localStorageManager.clearSyncTime();
   // 保留中断标记以防残缺文件上传，但立即清零重试计数以便重新触发恢复下载
   // Keep pending markers to prevent uploading truncated files, but reset attempt counts for immediate recovery
@@ -61,9 +69,14 @@ export const resetSettingSyncTime = async (plugin: FastSync, silent = false) => 
   if (!silent) {
     showSyncNotice($("setting.debug.clear_time_success"));
   }
+  return true;
 };
 
 export const rebuildAllHashes = async (plugin: FastSync) => {
+  if (plugin.fileHashManager?.isReady?.() === false) {
+    showSyncNotice($(plugin.fileHashManager.hasRemoteChanged() ? "ui.hash_recovery.remote_changed" : "ui.hash_recovery.required"));
+    return;
+  }
   await plugin.fileHashManager.rebuildHashMap();
   await plugin.configHashManager.rebuildHashMap();
 };
@@ -161,7 +174,7 @@ function restartStalledSync(plugin: FastSync, intervalId?: number): void {
   plugin.updateStatusBar("Sync stalled, restarting…");
   window.setTimeout(() => {
     if (plugin.websocket.isOpen && !plugin.isSyncing) {
-      void handleSync(plugin, plugin.localStorageManager.getMetadata("isInitSync") as boolean);
+      startupSync(plugin);
     }
   }, 5000);
 }
@@ -211,6 +224,10 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
   const overallPercentage = plugin.progressTracker.getOverallPct();
 
   if (allSyncDone && allDownloadsComplete && bufferCleared && !plugin.isSyncRequesting) {
+    if (plugin.syncState.revalidatingHashState &&
+      (plugin.pendingUploadHashes.size || plugin.pendingNoteModifies.size || plugin.pendingConfigModifies.size ||
+        !plugin.concurrencyLimiter.isIdle())) return;
+    plugin.fileHashManager?.flush?.();
     if (intervalId) {
       window.clearInterval(intervalId);
       if (plugin.syncState.progressCheckIntervalId === intervalId) {
@@ -290,6 +307,8 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     // before resetSyncTasks (which also clears offlineGuardSkippedThisRound), so we can decide
     // below whether refreshing lastSyncSuccessTime is trustworthy
     const offlineGuardSkippedThisRound = plugin.syncState.offlineGuardSkippedThisRound;
+    const revalidatedHashState = syncType === "full" && plugin.syncState.revalidatingHashState &&
+      !offlineGuardSkippedThisRound && totalFailed === 0 && plugin.expectedSyncCount > 0;
 
     plugin.syncState.activeSyncContext = null; // 同步完成，清空活跃的上下文 / Sync completed, reset the active context
     plugin.isSyncing = false;
@@ -342,11 +361,14 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     if (!offlineGuardSkippedThisRound && totalFailed === 0) {
       plugin.localStorageManager.setMetadata("lastSyncSuccessTime", Date.now());
     }
+    if (revalidatedHashState) plugin.fileHashManager.markFullSyncComplete();
 
     // 重新下载上次写盘被打断的附件 / Download again attachments whose last write was interrupted
-    void recoverInterruptedDownloads(plugin).catch(e => dumpError("[Sync] Interrupted download recovery failed", e))
-      // 重新请求之前失败或没下完的附件 / Request again attachments whose earlier download failed or never finished
-      .then(() => retryUnfinishedDownloads(plugin)).catch(e => dumpError("[Sync] Retrying unfinished downloads failed", e));
+    if (!plugin.fileHashManager?.requiresFullSync?.()) {
+      void recoverInterruptedDownloads(plugin).catch(e => dumpError("[Sync] Interrupted download recovery failed", e))
+        // 重新请求之前失败或没下完的附件 / Request again attachments whose earlier download failed or never finished
+        .then(() => retryUnfinishedDownloads(plugin)).catch(e => dumpError("[Sync] Retrying unfinished downloads failed", e));
+    }
 
     // 如果开启了云预览，在首次同步后检查所有附件在服务端的状态
     if (plugin.settings.cloudPreviewEnabled) {
@@ -643,9 +665,21 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
  * 启动全量/增量同步
  */
 export const handleSync = async function (plugin: FastSync, isLoadLastTime: boolean = true, syncMode: SyncMode = "auto") {
+  if (plugin.fileHashManager?.isReady?.() === false) {
+    showSyncNotice($(plugin.fileHashManager.hasRemoteChanged?.() ? "ui.hash_recovery.remote_changed" : "ui.hash_recovery.required"));
+    return;
+  }
   if (plugin.isSyncing) {
     dump("Sync already in progress, skipping");
     return;
+  }
+  const revalidateHashState = plugin.fileHashManager?.requiresFullSync?.() === true;
+  if (revalidateHashState) {
+    if (plugin.fileHashManager.wasExplicitlyRecovered() && (isLoadLastTime || syncMode !== "auto")) {
+      showSyncNotice($("ui.hash_recovery.manual_full"));
+      return;
+    }
+    isLoadLastTime = false;
   }
   plugin.isSyncing = true;
 
@@ -695,6 +729,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     plugin.currentSyncType = isLoadLastTime ? 'incremental' : 'full';
     plugin.syncTypeCompleteCount = 0;
     plugin.resetSyncTasks();
+    plugin.syncState.revalidatingHashState = revalidateHashState && syncMode === "auto";
 
     const shouldSyncNotes = syncMode === "auto" || syncMode === "note";
     const shouldSyncConfigs = syncMode === "auto" || syncMode === "config";
@@ -909,7 +944,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                       new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error(`Hash timeout`)), 15000))
                     ]);
                     plugin.scannedNoteHashes.set(notePath, { hash: contentHash, mtime: noteMtime, size: noteSize });
-                    const baseHash = plugin.fileHashManager.getPathHash(notePath);
+                    const baseHash = plugin.fileHashManager.getPathHash(notePath, contentHash);
                     notes.push({
                       path: notePath,
                       pathHash: hashContent(notePath),
@@ -963,7 +998,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                     ]);
                     plugin.scannedFileHashes.set(attPath, { hash: contentHash, mtime: attMtime, size: attSize });
                     plugin.syncState.announcedUploads.set(attPath, { hash: contentHash, mtime: attMtime, size: attSize });
-                    const baseHash = plugin.fileHashManager.getPathHash(attPath);
+                    const baseHash = plugin.fileHashManager.getPathHash(attPath, contentHash);
                     files.push({
                       path: attPath,
                       pathHash: hashContent(attPath),
@@ -997,7 +1032,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       dump(`[ScanPerf] Scan done: ${hashComputeCount}/${MAX_HASH_PER_CYCLE} hashes computed, notes=${notes.length}, files=${files.length}, folders=${folders.length}`);
 
       // 检测被删除的文件 (对比哈希表和本地 Vault)
-      if (plugin.settings.offlineDeleteSyncEnabled) {
+      if (plugin.settings.offlineDeleteSyncEnabled && !revalidateHashState) {
         const trackedPaths = plugin.fileHashManager.getAllPaths();
         const localPathsSet = new Set(list.map(f => f.path)); // 优化：使用 Set 提高查找效率
         let delCount = 0;
@@ -1161,7 +1196,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     }
 
     // 检测被删除的配置文件 (对比哈希表和本地配置)
-    if (plugin.settings.configSyncEnabled && shouldSyncConfigs && plugin.settings.offlineDeleteSyncEnabled) {
+    if (plugin.settings.configSyncEnabled && shouldSyncConfigs && plugin.settings.offlineDeleteSyncEnabled && !revalidateHashState) {
       if (plugin.configHashManager && plugin.configHashManager.isReady()) {
         const trackedConfigPaths = plugin.configHashManager.getAllPaths();
         const localConfigPathsSet = new Set(configPaths);
