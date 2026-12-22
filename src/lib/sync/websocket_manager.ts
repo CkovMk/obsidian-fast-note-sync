@@ -321,6 +321,7 @@ export class WebSocketManager {
     if (!this.isStructuredMessageData(data)) {
       return;
     }
+    if (data.context && this.plugin.syncState.cancelledSyncContexts?.has(data.context)) return;
     if (msgAction !== WSAction.ClientReceiveAuth && msgAction !== WSAction.ClientReceiveInfo && this.hashStatePausesMessages()) return;
 
     // 记录接收到的消息

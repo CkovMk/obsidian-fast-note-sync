@@ -428,7 +428,7 @@ const keepEditedFile = async (plugin: FastSync, path: string): Promise<void> => 
 }
 
 // 上传中的文件追踪，用于删除时取消上传
-const activeUploadsMap = new Map<string, { cancelled: boolean; checkpointKey?: string }>()
+const activeUploadsMap = new Map<string, { cancelled: boolean; checkpointKey: string; recheckFile?: TFile }>()
 
 // 全局中止信号，用于插件卸载时
 export let isPluginUnloading = false;
@@ -439,11 +439,13 @@ const pathToSessionIdMap = new Map<string, string>()
 const uploadAckTimers = new Map<string, number>()
 const uploadRetries = new Map<string, number>()
 const uploadContexts = new Map<string, string | null>()
+const uploadChecks = new Map<string, { file: TFile; hash: string; mtime: number; size: number; sent: boolean }>()
 
 function clearUploadTracking(path: string): void {
   const timer = uploadAckTimers.get(path)
   if (timer !== undefined) window.clearTimeout(timer)
   uploadAckTimers.delete(path)
+  uploadChecks.delete(path)
   const active = activeUploadsMap.get(path)
   if (active) active.cancelled = true
   activeUploadsMap.delete(path)
@@ -487,6 +489,10 @@ function recoverUpload(path: string, plugin: FastSync): void {
   uploadRetries.set(path, attempts)
   const file = plugin.app.vault.getFileByPath(path)
   if (attempts > 2 || !file) {
+    plugin.syncState.announcedUploads.delete(path)
+    if (plugin.pendingUploadHashes.delete(path)) {
+      plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
+    }
     plugin.fileSyncTasks.failed++
     const page = plugin.syncState.pendingFilePushPageIndex.get(path)
     plugin.syncState.pendingFilePushPageIndex.delete(path)
@@ -694,6 +700,7 @@ export const clearUploadQueue = () => {
   for (const timer of uploadAckTimers.values()) window.clearTimeout(timer)
   for (const state of activeUploadsMap.values()) state.cancelled = true
   uploadAckTimers.clear()
+  uploadChecks.clear()
   uploadContexts.clear()
   uploadRetries.clear()
   activeUploadsMap.clear()
@@ -787,14 +794,24 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       // Temporarily store hash in pending map, update hashManager only after server FileUploadAck
       // 新建操作覆盖删除意图，清除 pending 防止晚到的 Ack 错误删除新文件 hash
       // New upload supersedes delete intent; clear pending to prevent stale Ack from removing new hash
+      // Responses identify the path, so keep its advertised version until the server answers.
+      const active = activeUploadsMap.get(data.path)
+      if (active) {
+        active.recheckFile = file
+        return
+      }
+      if (uploadChecks.has(data.path) && uploadContexts.get(data.path) === plugin.syncState.activeSyncContext) return
+      if (!await plugin.concurrencyLimiter.waitForSlot(file.path)) return
       plugin.pendingFileDeleteAcks.delete(file.path)
       plugin.pendingUploadHashes.set(file.path, contentHash)
       plugin.syncState.announcedUploads.set(file.path, { hash: contentHash, mtime: stat.mtime, size: stat.size })
       plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
-      if (!await plugin.concurrencyLimiter.waitForSlot(file.path)) return
       uploadContexts.set(file.path, plugin.syncState.activeSyncContext)
+      const check = { file, hash: contentHash, mtime: data.mtime, size: data.size, sent: false }
+      uploadChecks.set(data.path, check)
       armUploadAckTimeout(file.path, plugin)
-      void plugin.websocket.SendMessage("FileUploadCheck", data)
+      void plugin.websocket.SendMessage("FileUploadCheck", data,
+        () => uploadChecks.get(data.path) !== check, () => { check.sent = true })
       dump(`File modify check sent`, data.path, data.contentHash)
     } finally {
       plugin.removeIgnoredFile(file.path)
@@ -1048,9 +1065,12 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
   if (data.pageIndex !== undefined) {
     plugin.syncState.pendingFilePushPageIndex.set(data.path, data.pageIndex)
   }
+  const check = data.pageIndex === undefined ? uploadChecks.get(data.path) : undefined
+  const announced = check?.sent ? check : plugin.syncState.announcedUploads.get(data.path)
 
   const chunkSize = data.chunkSize || 1024 * 1024
-  const actualTotalChunks = file.stat.size === 0 ? 1 : Math.ceil(file.stat.size / chunkSize)
+  const uploadSize = announced?.size ?? file.stat.size
+  const actualTotalChunks = Math.max(1, Math.ceil(uploadSize / chunkSize))
 
   // 始终在进入并发队列前就累加待上传分片总数，以精确驱动进度条
   plugin.totalChunksToUpload += actualTotalChunks
@@ -1063,6 +1083,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     const previousTimer = uploadAckTimers.get(data.path)
     if (previousTimer !== undefined) window.clearTimeout(previousTimer)
     uploadAckTimers.delete(data.path)
+    uploadChecks.delete(data.path)
     const uploadState = { cancelled: false, checkpointKey };
     activeUploadsMap.set(data.path, uploadState);
     uploadContexts.set(data.path, plugin.syncState.activeSyncContext);
@@ -1072,7 +1093,6 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     // 服务端记录的是询问时报上去的哈希、大小和时间，内容却在此刻才读取。两者不符时放弃这次上传，重新询问
     // The server records the hash, size and mtime it was told when it was asked, but the content is only
     // read now. If they no longer match, drop this upload and ask again.
-    const announced = plugin.syncState.announcedUploads.get(data.path)
     const matchesAnnounced = async (): Promise<boolean> => {
       if (!announced) return true
       const stat = await plugin.app.vault.adapter.stat(file.path)
@@ -1084,6 +1104,9 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
       try { plugin.app.saveLocalStorage(checkpointKey, null) } catch { /* ignore */ }
       plugin.syncState.pendingFilePushPageIndex.delete(data.path)
       clearUploadTracking(data.path)
+      if (plugin.pendingUploadHashes.delete(data.path)) {
+        plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
+      }
       plugin.totalChunksToUpload -= actualTotalChunks
       plugin.concurrencyLimiter.releaseSlot(data.path)
       plugin.recordSyncCompleted('file', data.pageIndex)
@@ -1092,6 +1115,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 
     // 大文件不整份读入内存，发送时逐片读取 / Large files are not loaded whole; each chunk is read when it is sent
     let reader: FileRangeReader | null = null
+    let awaitingAck = false
     try {
       if (!await matchesAnnounced()) {
         announceAgain()
@@ -1099,7 +1123,6 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
       }
       // 延迟到任务排到时才读取文件内容, 减少内存积压
       let content: ArrayBuffer | null = null;
-      const uploadSize = file.stat.size
       if (uploadSize > FILE_HASH_THRESHOLD) {
         reader = new FileRangeReader(plugin.app, file.path)
       } else {
@@ -1133,9 +1156,11 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
       // 将 hash 暂存到 pending map，等待服务端 FileUploadAck 后再写入 hashManager
       // Temporarily store hash in pending map, update hashManager only after server FileUploadAck
       plugin.pendingUploadHashes.set(data.path, contentHash)
+      if (announced) {
+        const { hash, size, mtime } = announced
+        plugin.syncState.announcedUploads.set(data.path, { hash, size, mtime })
+      }
       plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
-      // 记录当前文件的 mtime/size 到缓存，以便后续利用
-      plugin.fileHashManager.setFileHash(data.path, contentHash, announced?.mtime ?? file.stat.mtime, announced?.size ?? file.stat.size)
 
       // 使用外层计算好的 actualTotalChunks
 
@@ -1294,7 +1319,8 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 
       // 手动置空辅助 GC
       content = null;
-      if (!uploadState.cancelled && sessionIdToPathMap.has(data.sessionId)) armUploadAckTimeout(data.path, plugin);
+      awaitingAck = !uploadState.cancelled && sessionIdToPathMap.has(data.sessionId)
+      if (awaitingAck) armUploadAckTimeout(data.path, plugin);
 
       // 上传完成后，如果开启了附件云预览 - 上传后删除，则删除本地附件
       if (plugin.settings.cloudPreviewEnabled && plugin.settings.cloudPreviewAutoDeleteLocal) {
@@ -1347,9 +1373,8 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
       plugin.recordSyncCompleted('file', data.pageIndex)
     } finally {
       reader?.close()
-      // 任务结束（完成或取消/失败），移除活跃标记
-      // Keep the session mapping until ACK/error, which arrives after the send loop.
-      if (activeUploadsMap.get(data.path) === uploadState) activeUploadsMap.delete(data.path);
+      // Keep the advertised version and deferred edit until ACK or timeout.
+      if (!awaitingAck && activeUploadsMap.get(data.path) === uploadState) activeUploadsMap.delete(data.path);
     }
   }
 
@@ -1431,6 +1456,21 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     }
   }
 
+  // An older committed cursor can replay metadata for an attachment already confirmed locally.
+  const path = normalizePath(data.path);
+  const hashes = plugin.fileHashManager;
+  const file = data.contentHash && hashes?.getPathHash?.(path) === data.contentHash
+    ? plugin.app.vault.getFileByPath(path) : null;
+  if (file?.path === data.path && file.stat.size === data.size &&
+    hashes.getValidHash?.(file.path, file.stat.mtime, file.stat.size) === data.contentHash &&
+    !hasPendingDownloadCommit(plugin, file.path)) {
+    forgetDownload(plugin, file.path);
+    if (data.lastTime && data.lastTime > Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"))) {
+      plugin.localStorageManager.setMetadata("lastFileSyncTime", data.lastTime);
+    }
+    plugin.recordSyncCompleted('file', data.pageIndex);
+    return;
+  }
   rememberDownload(plugin, data.path, { size: data.size, mtime: data.mtime, ctime: data.ctime, contentHash: data.contentHash, ...retry })
 
   // 等待并发槽位，防止大量并发下载导致内存耗尽
@@ -1614,13 +1654,24 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
  */
 export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return
-  const pendingPage = plugin.syncState.pendingFilePushPageIndex.get(data.path)
-  const completionPage = pendingPage ?? data.pageIndex
-  clearUploadTracking(data.path)
-  uploadContexts.delete(data.path)
-  uploadRetries.delete(data.path)
-  plugin.syncState.pendingFilePushPageIndex.delete(data.path)
-  plugin.concurrencyLimiter.releaseSlot(data.path)
+  const check = uploadChecks.get(data.path)
+  // An mtime message from a sync page compares the inventory, not a later upload check.
+  const checkedUpload = data.pageIndex === undefined && check?.sent &&
+    uploadContexts.get(data.path) === plugin.syncState.activeSyncContext ? check : undefined
+  const completionPage = checkedUpload ? plugin.syncState.pendingFilePushPageIndex.get(data.path) : data.pageIndex
+  const matchesPending = checkedUpload && plugin.pendingUploadHashes.get(data.path) === checkedUpload.hash
+  if (checkedUpload) {
+    clearUploadTracking(data.path)
+    uploadContexts.delete(data.path)
+    uploadRetries.delete(data.path)
+    plugin.syncState.pendingFilePushPageIndex.delete(data.path)
+    if (matchesPending) {
+      plugin.pendingUploadHashes.delete(data.path)
+      plugin.syncState.announcedUploads.delete(data.path)
+      plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
+    }
+    plugin.concurrencyLimiter.releaseSlot(data.path)
+  }
 
   if (isPathExcluded(data.path, plugin)) {
     plugin.recordSyncCompleted('file', completionPage);
@@ -1636,9 +1687,20 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
   dump(`Receive file sync mtime: `, data.path, data.mtime)
   const normalizedPath = normalizePath(data.path)
 
+  let recheckFile: TFile | undefined
   await plugin.lockManager.withLock(normalizedPath, async () => {
     const file = plugin.app.vault.getFileByPath(normalizedPath)
     if (file) {
+      if (checkedUpload) {
+        const stat = await plugin.app.vault.adapter.stat(normalizedPath)
+        if (!matchesPending || file !== checkedUpload.file || stat?.mtime !== checkedUpload.mtime ||
+          stat.size !== checkedUpload.size || plugin.pendingUploadHashes.has(data.path)) {
+          if (!uploadChecks.has(data.path)) recheckFile = file
+          return
+        }
+        plugin.fileHashManager.setFileHash(data.path, checkedUpload.hash, stat.mtime, stat.size)
+      }
+
       // 手机端改 mtime 只能整份重写；≥5 MiB 时 Obsidian 会先清空文件再分段追加，中途被杀会留下残缺文件，
       // 还会白白写入整个文件。只记录同步状态，不重写。
       // On mobile, setting mtime means rewriting the whole file; for >= 5 MiB Obsidian truncates first and
@@ -1675,9 +1737,9 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
     plugin.fileSyncTasks.failed++
   });
 
-  // FileSyncMtime 表示文件已在服务端存在（无需上传），释放 fileModify 中获取的并发槽位
-  // FileSyncMtime indicates file already exists on server (no upload needed), release slot acquired by fileModify
-  if (data.path) plugin.concurrencyLimiter.releaseSlot(data.path)
+  if (recheckFile) {
+    void fileModify(recheckFile, plugin, false, true).catch(error => dumpError("Could not check the newer attachment", error))
+  }
   plugin.recordSyncCompleted('file', completionPage)
 }
 
@@ -1788,9 +1850,7 @@ export const receiveFileSyncEnd = async function (data: unknown, plugin: FastSyn
   plugin.fileSyncTasks.needSyncMtime = syncData.needSyncMtimeCount || 0
   plugin.fileSyncTasks.needDelete = syncData.needDeleteCount || 0
 
-  // 无条件更新 lastFileSyncTime，确保包含服务端本轮同步后的所有异步操作（如 SyncResourceFID）
-  // Unconditionally update lastFileSyncTime to cover all async server-side ops after this sync round (e.g., SyncResourceFID)
-  plugin.localStorageManager.setMetadata("lastFileSyncTime", syncData.lastTime)
+  plugin.localStorageManager.recordSyncEndCursor("lastFileSyncTime", syncData.lastTime)
   plugin.syncTypeCompleteCount++
 }
 
@@ -2518,6 +2578,7 @@ export const receiveFileRenameAck = function (data: { lastTime?: number }, plugi
 // 收到 FileUploadAck，将 pending hash 转移到正式 hashManager 并更新 lastFileSyncTime
 // Receive FileUploadAck, move pending hash to formal hashManager and update lastFileSyncTime
 export const receiveFileUploadAck = function (data: { lastTime?: number; path?: string; pathHash?: string }, plugin: FastSync) {
+  const recheckFile = data.path ? activeUploadsMap.get(data.path)?.recheckFile : undefined
   // 服务端确认上传成功，将 pending hash 转移到正式 hashManager
   // Server confirmed upload success, move pending hash to formal hashManager
   if (data.path) {
@@ -2559,6 +2620,9 @@ export const receiveFileUploadAck = function (data: { lastTime?: number; path?: 
   const pushPageIndex = data.path ? plugin.syncState.pendingFilePushPageIndex.get(data.path) : undefined;
   if (data.path) plugin.syncState.pendingFilePushPageIndex.delete(data.path)
   plugin.recordSyncCompleted('file', pushPageIndex)
+  if (recheckFile && recheckFile.path === data.path) {
+    void fileModify(recheckFile, plugin).catch(error => dumpError("Could not check the newer attachment", error))
+  }
 }
 
 // 收到 FileDeleteAck，仅当路径仍在 pending set 中时才从 hashManager 移除

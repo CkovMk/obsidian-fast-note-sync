@@ -172,9 +172,10 @@ async function checkPendingDownloadCommit(scenario) {
   const plugin = {
     settings: { syncEnabled: true, cloudPreviewEnabled: false },
     app: { vault: {
-      adapter: { getRealPath: p => physical.get(p) ?? p },
+      adapter: { getRealPath: p => physical.get(p) ?? p, exists: async p => files.has(p) },
       getFileByPath: p => files.get(p),
-      trash: async f => deleted.push(f.path),
+      getAbstractFileByPath: p => files.get(p),
+      trash: async f => { deleted.push(f.path); files.delete(f.path); },
     } },
     lockManager: { withLock: async (_, callback) => callback() },
     addIgnoredFile() {}, removeIgnoredFile() {},

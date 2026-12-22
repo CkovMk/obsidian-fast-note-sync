@@ -696,7 +696,7 @@ export default class FastSync extends Plugin {
 
   onunload() {
     // 取消当前正在进行的同步，重置运行时状态
-    cancelSync(this)
+    void cancelSync(this)
     abortAllFileOperations()
     this.localStorageManager?.stopWatch()
     this.shareIndicatorManager?.unload()

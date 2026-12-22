@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { baselinePath, cachePath, fixture as hashStateFixture } from './helpers/hash-state.mjs';
 
 const noop = () => {};
 class MockFile {}
@@ -20,7 +21,8 @@ function load(file, extra = {}, globals = {}) {
     require: id => id === 'obsidian' ? { normalizePath: x => x, TFile: MockFile, TFolder: class {}, Platform: { isMobile: false } }
       : id.includes('helpers') ? helpers
       : id.includes('sync_log_manager') ? { SyncLogManager: { getInstance: () => logs } }
-      : extra[id] || (id.includes('operator_file') ? { sweepStalledDownloadSessions: async () => 0 } : {}) });
+      : extra[id] || (id.endsWith('i18n/lang') ? { $: key => key }
+        : id.includes('operator_file') ? { sweepStalledDownloadSessions: async () => 0 } : {}) });
   return module.exports;
 }
 const { ConcurrencyLimiter } = load('src/lib/sync/concurrency_limiter.ts');
@@ -248,6 +250,75 @@ console.log('PASS: queue recovery, mtime ACK release/page attribution/context ro
 }
 
 {
+  const timers = new Map();
+  let nextTimer = 0;
+  const window = {
+    setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; },
+    clearTimeout: id => timers.delete(id),
+  };
+  const fileOps = load('src/lib/sync/operator_file.ts', {}, { window });
+  const actions = load('src/lib/sync/websocket_action.ts');
+  const { receiveOperators, checkSyncCompletion } = load('src/lib/sync/operator.ts', {
+    './operator_file': fileOps, './websocket_action': actions, '../../i18n/lang': { $: key => key },
+  }, { window, WebSocket: { OPEN: 1 } });
+  const { SyncProgressTracker } = load('src/lib/sync/sync_progress_tracker.ts', {}, { window });
+  const tracker = new SyncProgressTracker();
+  tracker.reset(['file']);
+  tracker.setDownloadTotal('file', 1);
+  tracker.recordUploadComplete('file');
+  tracker.recordPageProgress('file', 0, 1, true, true);
+
+  const path = 'already-on-server.png';
+  const file = Object.assign(new MockFile(), { path, stat: { size: 3, mtime: 2, ctime: 1 } });
+  const sent = [];
+  const metadata = new Map([['isInitSync', true]]);
+  const pending = new Map();
+  const stats = () => ({ needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, failed: 0 });
+  const p = {
+    isSyncing: true, settings: { syncEnabled: true, concurrencyControlEnabled: true, maxConcurrentUploads: 1 },
+    syncState: { activeSyncContext: 'recovering', currentSyncType: 'full', revalidatingHashState: true,
+      pendingFilePushPageIndex: new Map([[path, 0]]), newConflictedPathsThisRound: new Set(), announcedUploads: new Map() },
+    fileDownloadSessions: new Map(), syncPageStateMap: new Map(), progressTracker: tracker,
+    fileSyncTasks: stats(), noteSyncTasks: stats(), configSyncTasks: stats(), folderSyncTasks: stats(),
+    pendingUploadHashes: pending, pendingNoteModifies: new Map(), pendingConfigModifies: new Map(),
+    pendingFileDeleteAcks: new Set(), lastSyncMtime: new Map(),
+    app: { vault: { getFileByPath: () => file, adapter: { stat: async () => diskStat },
+      append: async (_, _text, times) => { file.stat.mtime = diskStat.mtime = times.mtime; } } },
+    fileHashManager: { getPathHash: () => null, getValidHash: () => 'same-hash', setFileHash: noop, flush: noop },
+    localStorageManager: { loadPending: () => new Map(), savePending: noop,
+      getMetadata: key => metadata.get(key), setMetadata: (key, value) => metadata.set(key, value) },
+    lockManager: { withLock: async (_, run) => run() }, addIgnoredFile: noop, removeIgnoredFile: noop,
+    recordSyncCompleted: (type, page) => tracker.recordCompleted(type, page),
+    resetSyncTasks: noop, updateStatusBar: noop, statusBarManager: { updateConflictBadge: noop },
+    websocket: { ws: { readyState: 1, bufferedAmount: 0 }, SendMessage: async (action, data, _, after) => {
+      sent.push([action, data.contentHash]);
+      after?.();
+    } },
+  };
+  const diskStat = { ...file.stat };
+  p.concurrencyLimiter = new ConcurrencyLimiter(p);
+  await fileOps.fileModify(file, p, false, true);
+  assert.deepEqual(sent, [['FileUploadCheck', 'same-hash']]);
+  await receiveOperators.get(actions.FileSyncMtime)({ path, mtime: 3, ctime: 1, lastTime: 20, context: 'recovering' }, p);
+  await checkSyncCompletion(p);
+  assert.equal(p.isSyncing, false, 'a server mtime response settles the checked upload and lets recovery finish');
+  assert.deepEqual(sent, [['FileUploadCheck', 'same-hash']], 'the matching attachment is not sent again');
+
+  p.syncState.activeSyncContext = 'next-round';
+  p.fileHashManager.getValidHash = (_, mtime) => mtime === 4 ? 'earlier-edit' : 'latest-edit';
+  file.stat.mtime = diskStat.mtime = 4;
+  await fileOps.fileModify(file, p, false, true);
+  diskStat.mtime = 5; // Obsidian's index still shows the earlier mtime.
+  await fileOps.fileModify(file, p, false, true);
+  assert.deepEqual(sent.slice(1), [['FileUploadCheck', 'earlier-edit']], 'only one check per path can await an unversioned response');
+  await receiveOperators.get(actions.FileSyncMtime)({ path, mtime: 4, ctime: 1, context: 'next-round' }, p);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(diskStat.mtime, 5, 'the earlier response cannot rewrite the newer local edit');
+  assert.deepEqual(sent.at(-1), ['FileUploadCheck', 'latest-edit'], 'the newer edit gets its own check');
+  fileOps.clearUploadQueue();
+}
+
+{
   Object.assign(helpers, { isLargeBinarySyncRisk: () => false, logMemorySnapshot: noop,
     hashFileAsync: async () => 'hash', hashArrayBuffer: async () => 'hash', sleep: async () => {}, getSafeCtime: () => 1 });
   const timers = new Map(); let timerId = 0;
@@ -358,3 +429,198 @@ console.log('PASS: retransmission deduplication, late session errors, renewal, s
   assert.equal(partial.files.length, 0, 'unchanged acknowledged files still respect the incremental cursor');
 }
 console.log('PASS: full-sync inventory and downloads share the attachment size switch');
+
+{
+  const { SyncState } = load('src/lib/sync/sync_state.ts', {}, { window: { clearInterval: noop } });
+  const realHelpers = load('src/lib/utils/helpers.ts');
+  Object.assign(helpers, { isLargeBinarySyncRisk: realHelpers.isLargeBinarySyncRisk,
+    hashFileAsync: realHelpers.hashFileAsync, hashFileWithStat: realHelpers.hashFileWithStat,
+    hashArrayBuffer: realHelpers.hashArrayBuffer,
+    getConfigSyncCustomDirs: () => [], generateUUID: () => 'recover-hashes' });
+  const { LocalStorageManager } = load('src/lib/storage/local_storage_manager.ts');
+  const actions = load('src/lib/sync/websocket_action.ts');
+  const fileOps = load('src/lib/sync/operator_file.ts', { '../../i18n/lang': { $: key => key } }, {
+    TextEncoder, window: { setTimeout: () => 1, clearTimeout: noop },
+  });
+  const { handleSync, receiveOperators, checkSyncCompletion, cancelSync } = load('src/lib/sync/operator.ts', {
+    '../../i18n/lang': { $: key => key }, './operator_file': fileOps, './operator_note': note, './websocket_action': actions,
+  }, { sleep: async () => {}, window: { setTimeout: () => 1, setInterval: () => 1, clearInterval: noop }, WebSocket: { OPEN: 1 } });
+  const { WebSocketManager } = load('src/lib/sync/websocket_manager.ts', {
+    './websocket_action': actions, './operator': { receiveOperators },
+  });
+
+  const path = 'same.zip';
+  const file = Object.assign(new MockFile(), { path, extension: 'zip', stat: { size: 1, mtime: 1, ctime: 1 } });
+  const serverPages = [];
+  const sent = [];
+  let localReads = 0;
+  async function recover(storage, localFiles = [file]) {
+    const vault = storage.plugin.app.vault;
+    vault.getAllLoadedFiles = () => localFiles;
+    vault.getFileByPath = candidate => localFiles.find(local => local.path === candidate) ?? null;
+    vault.read = async () => 'A';
+    vault.adapter.stat = async candidate => {
+      const local = vault.getFileByPath(candidate);
+      return local ? { type: 'file', ...local.stat } : null;
+    };
+    vault.adapter.readBinary = async () => { localReads++; return new Uint8Array([65]).buffer; };
+    const syncState = new SyncState();
+    Object.assign(storage.plugin, syncState, {
+      syncState, syncPageStateMap: new Map(),
+      fileSyncTasks: syncState.fileSyncTasks, noteSyncTasks: syncState.noteSyncTasks,
+      configSyncTasks: syncState.configSyncTasks, folderSyncTasks: syncState.folderSyncTasks,
+      settings: { ...storage.plugin.settings, syncEnabled: true, offlineDeleteSyncEnabled: true },
+      fileHashManager: storage.open(),
+      menuManager: { ribbonIconStatus: true },
+      progressTracker: { reset: noop, recordHashProgress: noop, setDownloadTotal: noop,
+        recordUploadComplete: noop, getTypeTaskTotal: () => 0, isTypeFullyDone: () => true,
+        getOverallPct: () => 100, forceComplete: noop },
+      folderSnapshotManager: { isReady: () => true, getAllPaths: () => [], setFolderMtimes: noop },
+      localStorageManager: new LocalStorageManager(storage.plugin),
+      concurrencyLimiter: new ConcurrencyLimiter(storage.plugin),
+      resetSyncTasks: () => syncState.resetSession(), updateStatusBar: noop, statusBarManager: { updateConflictBadge: noop },
+      recordSyncCompleted: noop,
+      websocket: { ws: { readyState: 1, bufferedAmount: 0 },
+        SendMessage: (action, data, _, after) => { sent.push([action, data]); after?.(); },
+        SendBinary: () => assert.fail('an identical attachment must not send any binary data') },
+      api: { getFileList: async page => {
+        serverPages.push(page);
+        return { list: [{ path, size: 1, mtime: 1, contentHash: '65' }], pager: { page, totalPages: 1 } };
+      } },
+    });
+    Object.defineProperty(storage.plugin, 'currentSyncType', {
+      get: () => syncState.currentSyncType, set: value => { syncState.currentSyncType = value; },
+    });
+    await storage.plugin.fileHashManager.initialize();
+    await handleSync(storage.plugin, true);
+  }
+
+  const original = hashStateFixture({ files: new Map([[baselinePath, '{}'], [cachePath, '{}']]),
+    local: new Map([['fns-isInitSync', 'true'], ['fns-lastFileSyncTime', '20'], ['fns-lastNoteSyncTime', '20']]) });
+  await recover(original);
+  assert.equal(localReads, 1, 'a missing content hash is calculated from the attachment');
+  assert.deepEqual(serverPages, [1], 'recovery checks content through the read-only server listing');
+  assert.equal(sent.find(([action]) => action === 'FileSync')[1].files[0].contentHash, '65');
+  assert.equal(original.plugin.localStorageManager.getMetadata('lastFileSyncTime'), 20, 'an attachment match must not advance the cursor');
+
+  // The server can send SyncEnd before processing finishes. Kill there and recover from the mirrors.
+  await receiveOperators.get(actions.FileSyncEnd)({ lastTime: 21, needUploadCount: 1 }, original.plugin);
+  assert.equal(original.plugin.localStorageManager.getMetadata('lastFileSyncTime'), 20,
+    'an interrupted revalidation must retain its committed cursor');
+  const localAfterRestart = new Map(original.local);
+  localAfterRestart.delete('fns-syncHashMap');
+  localAfterRestart.delete('fns-fileHashMap');
+  const reopened = hashStateFixture({ files: new Map(original.files), local: localAfterRestart });
+  await recover(reopened);
+  assert.equal(localReads, 1, 'the verified hash is reusable after a cold restart');
+  assert.deepEqual(serverPages, [1], 'a confirmed attachment is not checked against the listing again');
+  assert.equal(reopened.plugin.fileHashManager.getPathHash(path), '65');
+  assert.ok(sent.filter(([action]) => action === 'FileSync').every(([, data]) => data.delFiles.length === 0));
+
+  await receiveOperators.get(actions.FileSyncEnd)({ lastTime: 22 }, reopened.plugin);
+  await checkSyncCompletion(reopened.plugin);
+  assert.equal(reopened.plugin.localStorageManager.getMetadata('lastFileSyncTime'), 22,
+    'a successful revalidation advances the cursor');
+  const completed = hashStateFixture({ files: new Map(reopened.files), local: new Map(reopened.local) });
+  await recover(completed);
+  const [, nextInventory] = sent.filter(([action]) => action === 'FileSync').at(-1);
+  assert.equal(nextInventory.lastTime, 22);
+  assert.equal(nextInventory.files.length, 0, 'the following incremental request omits the verified unchanged attachment');
+  reopened.plugin.fileHashManager.flush();
+
+  const uploaded = Object.assign(new MockFile(), { path: 'just-uploaded.zip', extension: 'zip', stat: { size: 1, mtime: 19, ctime: 1 } });
+  const savedNote = Object.assign(new MockFile(), { path: 'just-uploaded.md', extension: 'md', stat: { size: 1, mtime: 19, ctime: 1 } });
+  await completed.plugin.fileHashManager.flushVerified();
+  const running = hashStateFixture({ files: new Map(completed.files), local: new Map(completed.local),
+    maySave: key => key !== 'fns-syncHashMap' && key !== 'fns-fileHashMap' });
+  await recover(running, [file, uploaded, savedNote]);
+  running.plugin.pendingUploadHashes.set(uploaded.path, '65');
+  running.plugin.pendingNoteModifies.set(savedNote.path, '65');
+  await receiveOperators.get(actions.FileUploadAck)({ path: uploaded.path, lastTime: 23 }, running.plugin);
+  await receiveOperators.get(actions.NoteModifyAck)({ path: savedNote.path, lastTime: 24 }, running.plugin);
+  assert.equal(running.plugin.localStorageManager.getMetadata('lastFileSyncTime'), 22,
+    'a single acknowledged attachment cannot advance the cursor for the whole incomplete round');
+  const stoppedContext = running.plugin.syncState.activeSyncContext;
+  let releaseMirror;
+  const mirrorBlocked = new Promise(resolve => { releaseMirror = resolve; });
+  let mirrorStarted;
+  const waitingForMirror = new Promise(resolve => { mirrorStarted = resolve; });
+  const write = running.plugin.app.vault.adapter.write;
+  running.plugin.app.vault.adapter.write = async (target, value) => {
+    if (target === baselinePath || target === baselinePath.replace('.json', '.previous.json')) {
+      mirrorStarted();
+      await mirrorBlocked;
+    }
+    await write(target, value);
+  };
+  const stopping = cancelSync(running.plugin);
+  await Promise.race([waitingForMirror, stopping.then(() => assert.fail('cancel reported before starting the baseline write'))]);
+  let stopped = false;
+  void stopping.then(() => { stopped = true; });
+  await Promise.resolve();
+  assert.equal(stopped, false, 'cancel waits for the mirror write and read-back');
+  releaseMirror();
+  assert.equal(await stopping, true);
+  const savedCursor = running.plugin.localStorageManager.getMetadata('lastFileSyncTime');
+  const socket = Object.create(WebSocketManager.prototype);
+  socket.plugin = running.plugin;
+  socket.client = { notifyActivity: noop };
+  socket.handleStructuredMessage(actions.FileSyncEnd, {
+    context: stoppedContext, vault: running.plugin.settings.vault, code: 200, data: { lastTime: 999 },
+  });
+  assert.equal(running.plugin.localStorageManager.getMetadata('lastFileSyncTime'), savedCursor,
+    'a cancelled sync context cannot change the cursor after its checkpoint was saved');
+
+  const afterCancel = hashStateFixture({ files: new Map(running.files), local: new Map(running.local) });
+  await recover(afterCancel, [file, uploaded, savedNote]);
+  assert.equal(afterCancel.plugin.fileHashManager.getPathHash(uploaded.path), '65', 'cancel saves the acknowledged attachment to the verified mirror');
+  assert.equal(afterCancel.plugin.fileHashManager.getPathHash(savedNote.path), '65', 'cancel saves the acknowledged note to the verified mirror');
+  const [, resumedFiles] = sent.filter(([action]) => action === 'FileSync').at(-1);
+  const [, resumedNotes] = sent.filter(([action]) => action === 'NoteSync').at(-1);
+  assert.ok(!resumedFiles.files.some(entry => entry.path === uploaded.path), 'the next incremental request omits the confirmed attachment');
+  assert.ok(!resumedNotes.notes.some(entry => entry.path === savedNote.path), 'the next incremental request omits the confirmed note');
+  // The committed cursor predates this upload, so the server can advertise it on replay.
+  const sentBeforeReplay = sent.length;
+  await receiveOperators.get(actions.FileSyncUpdate)({ path: uploaded.path, pathHash: 'uploaded',
+    contentHash: '65', size: 1, mtime: 19, ctime: 1, lastTime: 23 }, afterCancel.plugin);
+  assert.ok(!sent.slice(sentBeforeReplay).some(([action]) => action === 'FileChunkDownload'),
+    'a replay of a confirmed local version must not download its bytes again');
+  await afterCancel.plugin.fileHashManager.flushVerified();
+
+  const unconfirmed = Object.assign(new MockFile(), { path: 'unconfirmed.zip', extension: 'zip', stat: { size: 1, mtime: 19, ctime: 1 } });
+  const awaitingAck = hashStateFixture({ files: new Map(afterCancel.files), local: new Map(afterCancel.local) });
+  await recover(awaitingAck, [file, unconfirmed]);
+  awaitingAck.plugin.app.vault.readBinary = awaitingAck.plugin.app.vault.adapter.readBinary;
+  const sentChunk = new Promise(resolve => {
+    awaitingAck.plugin.websocket.SendBinary = async () => { resolve(); return 'sent'; };
+  });
+  await receiveOperators.get(actions.FileUpload)({ path: unconfirmed.path, pathHash: 'unconfirmed',
+    sessionId: 'a'.repeat(36), chunkSize: 1 }, awaitingAck.plugin);
+  await sentChunk;
+  await cancelSync(awaitingAck.plugin);
+
+  const unconfirmedRestart = hashStateFixture({ files: new Map(awaitingAck.files), local: new Map(awaitingAck.local) });
+  await recover(unconfirmedRestart, [file, unconfirmed]);
+  const [, unchecked] = sent.filter(([action]) => action === 'FileSync').at(-1);
+  assert.ok(unchecked.files.some(entry => entry.path === unconfirmed.path), 'a sent but unacknowledged attachment still needs to be compared');
+  await unconfirmedRestart.plugin.fileHashManager.flushVerified();
+
+  const normal = hashStateFixture({ files: new Map(afterCancel.files), local: new Map(afterCancel.local),
+    maySave: key => key !== 'fns-syncHashMap' && key !== 'fns-fileHashMap' });
+  await recover(normal, [file, unconfirmed]);
+  // The upload can finish after the server took the inventory snapshot.
+  normal.plugin.pendingUploadHashes.set(unconfirmed.path, '65');
+  await receiveOperators.get(actions.FileSyncEnd)({ lastTime: 26 }, normal.plugin);
+  assert.equal(normal.plugin.fileHashManager.getPathHash(unconfirmed.path), null,
+    'FileSyncEnd does not acknowledge the upload');
+  await receiveOperators.get(actions.FileUploadAck)({ path: unconfirmed.path, lastTime: 29 }, normal.plugin);
+  await checkSyncCompletion(normal.plugin);
+  assert.equal(normal.plugin.isSyncing, false);
+  const afterCompletion = hashStateFixture({ files: new Map(normal.files), local: new Map(normal.local) });
+  await recover(afterCompletion, [file, unconfirmed]);
+  const [, next] = sent.filter(([action]) => action === 'FileSync').at(-1);
+  assert.equal(next.lastTime, 26, 'the completed round saves the baseline covering the committed cursor before returning');
+  assert.ok(!next.files.some(entry => entry.path === unconfirmed.path));
+  await afterCompletion.plugin.fileHashManager.flushVerified();
+}
+console.log('PASS: cancellation and restart preserve acknowledged hashes and keep unacknowledged content eligible');

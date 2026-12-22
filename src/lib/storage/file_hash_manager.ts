@@ -98,6 +98,11 @@ export class FileHashManager {
     this.syncMirror.flush();
   }
 
+  async flushVerified(): Promise<void> {
+    this.flush();
+    await Promise.all([this.mirror.flushAsync(), this.syncMirror.flushAsync()]);
+  }
+
   /**
    * 初始化哈希表
    * 比较 localStorage 与文件镜像的版本后恢复；两处都无有效缓存才重建。
@@ -179,8 +184,21 @@ export class FileHashManager {
     if (!this.isReady() || !this.needsFullSync) return;
     this.needsFullSync = false;
     this.explicitlyRecovered = false;
-    this.scheduleSave();
+  }
+
+  async saveSyncCheckpoint(cursors: BaselineIdentity["cursors"], revalidated: boolean): Promise<void> {
+    if (!this.isReady()) throw new Error("Hash state is not ready to save a sync checkpoint");
     this.flush();
+    if (revalidated || cursors.some((time, index) => time !== this.savedCursors[index])) {
+      const identity = this.baselineIdentity(cursors);
+      if (revalidated) {
+        identity.needsFullSync = false;
+        identity.recovered = false;
+      }
+      // Keep candidate cursors in the verified baseline before publishing them separately.
+      this.syncMirror.save(Object.fromEntries(this.syncHashMap), identity);
+    }
+    await Promise.all([this.mirror.flushAsync(), this.syncMirror.flushAsync()]);
   }
 
   private hasLocalSyncHistory(): boolean {

@@ -82,6 +82,7 @@ export interface FileListResponse {
         id: number;
         path: string;
         pathHash: string;
+        contentHash?: string;
         size: number;
         mtime: number;
         updatedAt: string;

@@ -16,7 +16,8 @@ const load = (file, requireStub) => {
   }).outputText;
   vm.runInNewContext(code, {
     module: mod, exports: mod.exports, console, Uint8Array, ArrayBuffer, DataView, TextEncoder, TextDecoder, AbortController,
-    window: { setTimeout: (fn) => setImmediate(fn), clearTimeout: noop }, require: requireStub,
+    window: { setTimeout: (fn, delay) => delay === 60000 ? null : setImmediate(fn), clearTimeout: clearImmediate },
+    require: requireStub,
   });
   return mod.exports;
 };
@@ -39,6 +40,7 @@ const bytes = (text) => new TextEncoder().encode(text);
 const hashOf = (text) => helpers.hashArrayBuffer(bytes(text).slice().buffer);
 
 function fixture(text) {
+  ops.clearUploadQueue();
   const disk = { data: bytes(text), mtime: 100, onRead: null };
   const file = new TFile("a.xlsx", { size: disk.data.length, mtime: 100 });
   const cache = new Map();
@@ -78,7 +80,10 @@ function fixture(text) {
     concurrencyLimiter: { waitForSlot: async () => true, releaseSlot: noop },
     websocket: {
       // 简化的服务端：收到询问即要求上传，收齐后按询问时的数据记录 / Minimal server: asks for the upload, records what it was told
-      SendMessage: (action, data) => { if (action === "FileUploadCheck") f.checks.push({ ...data }); },
+      SendMessage: (action, data, _before, after) => {
+        if (action === "FileUploadCheck") f.checks.push({ ...data });
+        after?.();
+      },
       SendBinary: async (frame, _prefix, before, after) => {
         if (before()) return "cancelled";
         after();
@@ -121,6 +126,9 @@ function fixture(text) {
     f.disk.onRead = () => { f.disk.onRead = null; f.write("after it", 200); };
     await ops.fileModify(f.file, f.plugin);
     assert.deepEqual([f.checks[0].size, f.checks[0].contentHash], [8, await hashOf("after it")]);
+    await f.upload();
+    ops.receiveFileUploadAck({ path: "a.xlsx" }, f.plugin);
+    f.write("changes again", 300);
     f.disk.onRead = () => f.write("x".repeat(f.disk.data.length + 1), f.disk.mtime + 1);
     await assert.rejects(ops.fileModify(f.file, f.plugin), /keeps changing/);
     assert.equal(f.checks.length, 1, "nothing is announced while the file keeps changing");
@@ -128,7 +136,9 @@ function fixture(text) {
   { // 询问之后、上传之前改了文件：不上传，重新询问 / Changed between the check and the upload: not uploaded, announced again
     const f = fixture("first");
     await ops.fileModify(f.file, f.plugin);
-    f.write("second version", 200);
+    f.write("second version", 200, false);
+    await ops.fileModify(f.file, f.plugin);
+    assert.equal(f.checks.length, 1, "only one check for the path is in flight");
     await f.upload();
     assert.equal(f.records.length, 0, "new content is not stored under the old hash and size");
     assert.equal(f.checks.length, 2);
@@ -161,9 +171,13 @@ function fixture(text) {
     await ops.fileModify(f.file, f.plugin);
     await f.upload();
     f.write("again", 300);
+    await ops.fileModify(f.file, f.plugin);
+    assert.equal(f.checks.length, 1, "the next edit waits for the current upload's acknowledgement");
     ops.receiveFileUploadAck({ path: "a.xlsx" }, f.plugin);
+    await f.settle();
     assert.equal(f.plugin.fileHashManager.getValidHash("a.xlsx", 300, 5), null);
     assert.equal(f.base.get("a.xlsx"), await hashOf("first"));
+    assert.equal(f.checks.at(-1).contentHash, await hashOf("again"));
   }
   console.log("upload metadata tests passed");
 })().catch((e) => { console.error(e); process.exitCode = 1; });

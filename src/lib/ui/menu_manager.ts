@@ -478,9 +478,9 @@ export class MenuManager {
           .setIcon("pause")
           .setTitle($("ui.menu.disable_sync"))
           .onClick(async () => {
-            cancelSync(this.plugin);
+            const cancelled = cancelSync(this.plugin);
             void this.plugin.websocket.unRegister(true);
-            showSyncNotice($("ui.menu.disable_sync_desc"));
+            if (await cancelled) showSyncNotice($("ui.menu.disable_sync_desc"));
           });
         (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.disable_sync_desc"));
       });
@@ -507,7 +507,7 @@ export class MenuManager {
         .setTitle($("ui.menu.default_sync"))
         .onClick(async () => {
           if (isRunningIncremental) {
-            cancelSync(this.plugin);
+            await cancelSync(this.plugin);
           } else if (isBlockedByFull) {
             showSyncNotice($("ui.menu.cancel_full_first"));
           } else {
@@ -539,7 +539,7 @@ export class MenuManager {
         .setTitle($("ui.menu.full_sync"))
         .onClick(async () => {
           if (isRunningFull) {
-            cancelSync(this.plugin);
+            await cancelSync(this.plugin);
           } else if (isBlockedByIncremental) {
             showSyncNotice($("ui.menu.cancel_default_first"));
           } else {

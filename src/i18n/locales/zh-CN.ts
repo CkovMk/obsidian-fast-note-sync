@@ -281,6 +281,7 @@ export default {
   "ui.status.timeout_partial": "同步超时，部分文件未完成，将在下一轮同步继续",
   "ui.status.failed": "同步失败",
   "ui.status.cancelled": "同步已取消",
+  "ui.status.cancelled_hash_save_failed": "同步已停止，但已确认的哈希写盘失败。重新开启同步时将重试保存。",
   "ui.status.conflict": "检测到同步冲突，已强制合并，需要手动处理 ${path}。",
   "ui.status.no_connection": "无法连接到服务器，请检查网络连接",
   "ui.status.config_imported": "已导入授权配置",

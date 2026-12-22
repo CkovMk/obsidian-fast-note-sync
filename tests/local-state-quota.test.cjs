@@ -17,14 +17,18 @@ const load = (file, requireStub) => {
   const code = ts.transpileModule(fs.readFileSync(path.join(root, file), "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  vm.runInNewContext(code, { module: mod, exports: mod.exports, console, window, require: requireStub, TextEncoder, TextDecoder });
+  vm.runInNewContext(code, { module: mod, exports: mod.exports, console, window, require: requireStub, TextEncoder, TextDecoder, crypto });
   return mod.exports;
 };
 const any = () => new Proxy(function () {}, { get: (_t, k) => (k === "then" ? undefined : any()), apply: () => any(), construct: () => ({}) });
 const helpers = load("src/lib/utils/helpers.ts", (id) => (id === "obsidian" ? { TFile, TFolder, normalizePath: (p) => p, Platform: {}, Notice: class {} } : any()));
+const versionedHashStore = load("src/lib/storage/versioned_hash_store.ts", () => helpers);
 const requireStub = (id) => {
   if (id === "obsidian") return { TFile, TFolder, normalizePath: (p) => p };
-  if (id.includes("utils/helpers")) return { ...helpers, dump: noop, dumpError: noop, showSyncNotice: noop };
+  if (id === "./versioned_hash_store") return versionedHashStore;
+  if (id.includes("utils/helpers")) return {
+    ...helpers, dump: noop, dumpError: noop, showSyncNotice: () => ({ setMessage: noop, hide: noop }),
+  };
   return any();
 };
 const managers = {
@@ -45,6 +49,7 @@ const managers = {
     const used = (skip) => [...store].reduce((n, [k, v]) => n + (k === skip ? 0 : k.length + v.length), 0);
     const plugin = {
       manifest: { id: "fns", dir: "fns" }, settings: {},
+      localStorageManager: { getMetadata: (key) => key === "isInitSync" },
       app: {
         // 与 Obsidian 1.15.1 的实现相同：异常被吞掉 / Same as Obsidian 1.15.1: errors are swallowed
         saveLocalStorage: (k, v) => {

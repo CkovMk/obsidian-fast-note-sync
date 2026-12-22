@@ -106,6 +106,33 @@ function commitScannedHashes(scanned: ScannedHashMap, commit: (m: ScannedHashMap
   }
 }
 
+/** Recover only positive matches. An absent row in this paginated listing is not a deletion. */
+async function recoverAttachmentBaselines(plugin: FastSync, files: SnapFile[], context: string): Promise<void> {
+  const hashes = plugin.fileHashManager;
+  const candidates = new Map(files.filter(file => hashes.getPathHash(file.path) !== file.contentHash)
+    .map(file => [file.path, file]));
+  for (let page = 1; candidates.size > 0; page++) {
+    const { list, pager } = await plugin.api.getFileList(page, 100);
+    if (plugin.syncState.activeSyncContext !== context || !hashes.isReady()) return;
+
+    let confirmed = false;
+    for (const remote of list ?? []) {
+      const local = candidates.get(remote.path);
+      if (!local || !remote.contentHash || remote.contentHash !== local.contentHash || remote.size !== local.size) continue;
+      const file = plugin.app.vault.getFileByPath(local.path);
+      if (!file || file.stat.mtime !== local.mtime || file.stat.size !== local.size ||
+        hasPendingDownloadCommit(plugin, local.path) || plugin.pendingUploadHashes.has(local.path)) continue;
+
+      hashes.setFileHash(local.path, local.contentHash, local.mtime, local.size);
+      candidates.delete(local.path);
+      confirmed = true;
+    }
+    if (confirmed) await hashes.flushVerified();
+    if (plugin.syncState.activeSyncContext !== context || !hashes.isReady() ||
+      !list?.length || !Number.isSafeInteger(pager?.totalPages) || page >= pager.totalPages) return;
+  }
+}
+
 
 
 /**
@@ -179,7 +206,7 @@ function restartStalledSync(plugin: FastSync, intervalId?: number): void {
   }, 5000);
 }
 
-export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _syncStartTime?: number, ownerContext?: string) {
+export async function checkSyncCompletion(plugin: FastSync, intervalId?: number, _syncStartTime?: number, ownerContext?: string) {
   // 会话归属守卫：本轮检测所属的 context 已被新会话取代，说明是旧会话的迟到定时器
   // （例如断线重连后旧会话的 BatchAck 超时才姗姗来迟），此时只清理自己的 interval，
   // 不再触碰任何共享同步状态，避免把新会话的进度/上下文误清掉
@@ -195,6 +222,7 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     }
     return;
   }
+  if (plugin.syncState.completionCheckpoint) return;
   void sweepStalledDownloadSessions(plugin);
 
   if (ownerContext && isSyncStalled(plugin, ownerContext)) {
@@ -227,7 +255,6 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     if (plugin.syncState.revalidatingHashState &&
       (plugin.pendingUploadHashes.size || plugin.pendingNoteModifies.size || plugin.pendingConfigModifies.size ||
         !plugin.concurrencyLimiter.isIdle())) return;
-    plugin.fileHashManager?.flush?.();
     if (intervalId) {
       window.clearInterval(intervalId);
       if (plugin.syncState.progressCheckIntervalId === intervalId) {
@@ -280,6 +307,38 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     // only to honestly surface "completed with N failures" instead of falsely reporting full success
     const totalFailed = plugin.noteSyncTasks.failed + plugin.fileSyncTasks.failed
       + plugin.configSyncTasks.failed + plugin.folderSyncTasks.failed;
+    const state = plugin.syncState;
+    const offlineGuardSkippedThisRound = state.offlineGuardSkippedThisRound;
+    const roundSucceeded = !offlineGuardSkippedThisRound && totalFailed === 0;
+    const revalidatedHashState = syncType === "full" && state.revalidatingHashState &&
+      roundSucceeded && plugin.expectedSyncCount > 0;
+    const { lastNoteSyncTime, lastFileSyncTime } = roundSucceeded ? (state.pendingSyncCursors ?? {}) : {};
+    const cursors: [number, number] = [
+      lastNoteSyncTime ?? (Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime")) || 0),
+      lastFileSyncTime ?? (Number(plugin.localStorageManager.getMetadata("lastFileSyncTime")) || 0),
+    ];
+    if (plugin.fileHashManager?.saveSyncCheckpoint) {
+      const context = state.activeSyncContext;
+      const checkpoint = plugin.fileHashManager.saveSyncCheckpoint(cursors, revalidatedHashState);
+      state.completionCheckpoint = checkpoint;
+      try {
+        await checkpoint;
+      } catch (error) {
+        if (state.completionCheckpoint === checkpoint) {
+          state.completionCheckpoint = null;
+          if (state.activeSyncContext === context) {
+            dumpError("Could not save the completed sync checkpoint", error);
+            await cancelSync(plugin);
+          }
+        }
+        return;
+      }
+      if (state.completionCheckpoint !== checkpoint) return;
+      state.completionCheckpoint = null;
+      if (state.activeSyncContext !== context) return;
+    } else {
+      plugin.fileHashManager?.flush?.();
+    }
 
     const summaryMessage = JSON.stringify({
       syncType,
@@ -300,15 +359,6 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
       message: summaryMessage,
       timestamp: Date.now()
     });
-
-    // C9: 在 resetSyncTasks（会连带重置 offlineGuardSkippedThisRound）之前先取走本轮是否被
-    // 离线超墓碑期保护拦截过的标记，用于下方决定是否可信地刷新 lastSyncSuccessTime
-    // C9: capture whether this round was intercepted by the offline tombstone-retention guard
-    // before resetSyncTasks (which also clears offlineGuardSkippedThisRound), so we can decide
-    // below whether refreshing lastSyncSuccessTime is trustworthy
-    const offlineGuardSkippedThisRound = plugin.syncState.offlineGuardSkippedThisRound;
-    const revalidatedHashState = syncType === "full" && plugin.syncState.revalidatingHashState &&
-      !offlineGuardSkippedThisRound && totalFailed === 0 && plugin.expectedSyncCount > 0;
 
     plugin.syncState.activeSyncContext = null; // 同步完成，清空活跃的上下文 / Sync completed, reset the active context
     plugin.isSyncing = false;
@@ -358,10 +408,12 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, _sync
     // was intercepted by the offline guard this round (user clicked "Cancel"), that batch of
     // risky files was never actually handled — refreshing the timestamp would zero out the
     // offline duration and silently defeat the guard on the very next round.
-    if (!offlineGuardSkippedThisRound && totalFailed === 0) {
+    if (roundSucceeded) {
       plugin.localStorageManager.setMetadata("lastSyncSuccessTime", Date.now());
     }
     if (revalidatedHashState) plugin.fileHashManager.markFullSyncComplete();
+    if (lastNoteSyncTime !== undefined) plugin.localStorageManager.setMetadata("lastNoteSyncTime", lastNoteSyncTime);
+    if (lastFileSyncTime !== undefined) plugin.localStorageManager.setMetadata("lastFileSyncTime", lastFileSyncTime);
 
     // 重新下载上次写盘被打断的附件 / Download again attachments whose last write was interrupted
     if (!plugin.fileHashManager?.requiresFullSync?.()) {
@@ -508,6 +560,8 @@ function receiveShareSyncRefresh(_data: unknown, plugin: FastSync): void {
  */
 async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "note" | "file" | "config" | "folder") {
   const syncData = data as SyncEndData;
+  const cancelled = () => syncData.context && plugin.syncState.cancelledSyncContexts?.has(syncData.context);
+  if (cancelled()) return;
   dump(`Receive ${type} sync end (wrapper):`, syncData.context, syncData);
 
   // SyncEnd 隐式全 ack（设计稿 §3.2）：本类型上行批发送若仍有窗口会话存活（W>0 时可能仍有在途 timer），
@@ -537,6 +591,7 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
   let offlineGuardSkipped = false;
   if ((type === "note" || type === "file") && tasks.needUpload > 0 && isOfflineTombstoneGuardDue(plugin)) {
     const proceed = await confirmOfflineTombstoneUpload(plugin, tasks.needUpload);
+    if (cancelled()) return;
     if (!proceed) {
       offlineGuardSkipped = true;
       plugin.syncState.offlineGuardSkippedThisRound = true;
@@ -575,13 +630,7 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
   } else if (type === "file") {
     plugin.fileHashManager.removeFileHashes(plugin.pendingDeleteFilePaths)
     plugin.pendingDeleteFilePaths.clear()
-    // 同步结束，提交本轮同步中可能产生的待确认上传 hash
-    plugin.fileHashManager.setFileHashes(plugin.pendingUploadHashes, (path) => {
-      const announced = plugin.syncState.announcedUploads.get(path)
-      return announced?.hash === plugin.pendingUploadHashes.get(path) ? announced : null
-    })
-    plugin.pendingUploadHashes.clear()
-    plugin.localStorageManager.clearPending('pendingUploadHashes')
+    // FileSyncEnd only finishes the inventory. FileUploadAck and FileSyncMtime settle uploads.
     // 同步结束，提交扫描阶段计算出的哈希 (Commit hashes calculated during scan)
     commitScannedHashes(plugin.scannedFileHashes, (m) => plugin.fileHashManager.bulkSetFromScanned(m));
     // 同步结束，强制落盘本轮防抖累积的哈希写入
@@ -604,6 +653,7 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
           return null
         }
       })
+      if (cancelled()) return;
     }
     plugin.pendingDeleteConfigPaths.clear()
     plugin.pendingConfigModifies.clear()
@@ -665,6 +715,8 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
  * 启动全量/增量同步
  */
 export const handleSync = async function (plugin: FastSync, isLoadLastTime: boolean = true, syncMode: SyncMode = "auto") {
+  const cancelled = plugin.syncState?.cancellationCheckpoint;
+  if (cancelled && !await cancelled && !await saveCancelledHashes(plugin)) return;
   if (plugin.fileHashManager?.isReady?.() === false) {
     showSyncNotice($(plugin.fileHashManager.hasRemoteChanged?.() ? "ui.hash_recovery.remote_changed" : "ui.hash_recovery.required"));
     return;
@@ -682,6 +734,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     isLoadLastTime = false;
   }
   plugin.isSyncing = true;
+  const context = generateUUID();
+  plugin.syncState.activeSyncContext = context;
+  dump(`Sync context generated: ${context}`);
 
   // 同步开始前，全局清空上一轮残留的 conflict-notes 物理冲突临时目录中的文件（位于插件目录下，避免 Windows 锁定目录报错）
   // Before sync: clear any leftover conflict-notes backup files from the previous round
@@ -690,6 +745,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
   try {
     if (await adapter.exists(conflictDir)) {
       const files = await adapter.list(conflictDir);
+      if (plugin.syncState.activeSyncContext !== context) return;
       const deletePromises: Promise<void>[] = [];
       if (files && files.files) {
         for (const f of files.files) {
@@ -701,17 +757,12 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
   } catch (e) {
     dump("Failed to clear conflict-notes folder:", e);
   }
+  if (plugin.syncState.activeSyncContext !== context) return;
 
   // 仅清空本轮捕获的局部新冲突集合，防止上一轮残留的冲突引起本轮再次多余弹出冲突列表。
   // 我们不再清空全局和持久化的 conflictedPaths 集合，这样在未解决冲突前，角标和状态栏均会一直保留它。
   plugin.syncState.newConflictedPathsThisRound.clear();
-  // 提到 try 外部，使 catch/finally 也能引用本次会话的 context 做归属判断
-  // Hoisted outside try so catch/finally can reference this session's context for ownership checks
-  let context = "";
   try {
-    context = generateUUID();
-    plugin.syncState.activeSyncContext = context; // 记录活跃的同步上下文 / Record the active sync context
-    dump(`Sync context generated: ${context}`);
     if (!plugin.menuManager.ribbonIconStatus) {
       // WebSocket 处于断开/退避状态，立即触发重连，连接成功后自动执行同步
       // WebSocket is disconnected/in backoff, trigger immediate reconnect and auto-sync on connect
@@ -1031,6 +1082,20 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       commitScannedHashes(plugin.scannedFileHashes, (m) => plugin.fileHashManager.bulkSetFromScanned(m));
       dump(`[ScanPerf] Scan done: ${hashComputeCount}/${MAX_HASH_PER_CYCLE} hashes computed, notes=${notes.length}, files=${files.length}, folders=${folders.length}`);
 
+      if (revalidateHashState) {
+        try {
+          await recoverAttachmentBaselines(plugin, files, context);
+        } catch (error) {
+          // Older/offline servers can still use the normal WebSocket comparison.
+          dump("Attachment baseline recovery via file listing failed", error);
+        }
+        if (plugin.syncState.activeSyncContext !== context) return;
+        if (!plugin.fileHashManager.isReady()) {
+          plugin.syncState.activeSyncContext = null;
+          return;
+        }
+      }
+
       // 检测被删除的文件 (对比哈希表和本地 Vault)
       if (plugin.settings.offlineDeleteSyncEnabled && !revalidateHashState) {
         const trackedPaths = plugin.fileHashManager.getAllPaths();
@@ -1273,6 +1338,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
     // Yield to let the 100% progress message render before entering WebSocket send phase
     await sleep(0);
+    if (plugin.syncState.activeSyncContext !== context) return;
 
     // 设置发起请求状态位，防止 checkSyncCompletion 过早判定结束 (Set requesting flag to prevent premature completion detection)
     plugin.isSyncRequesting = true;
@@ -1280,14 +1346,15 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     try {
       await handleRequestSend(plugin, syncMode, noteData, fileData, configData, folderData);
     } finally {
-      plugin.isSyncRequesting = false;
+      if (plugin.syncState.activeSyncContext === context) plugin.isSyncRequesting = false;
     }
+    if (plugin.syncState.activeSyncContext !== context) return;
 
     // 启动进度检测循环,每 100ms 检测一次(更频繁以获得更平滑的进度更新)
     // 同时记录开始时间，用于超时保底
     const syncStartTime = Date.now();
     const progressCheckInterval = window.setInterval(() => {
-      checkSyncCompletion(plugin, progressCheckInterval, syncStartTime, context);
+      void checkSyncCompletion(plugin, progressCheckInterval, syncStartTime, context);
     }, 100);
     plugin.syncState.progressCheckIntervalId = progressCheckInterval;
   } catch (error) {
@@ -1319,13 +1386,32 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
  * 取消当前正在进行的同步，并重置所有运行时状态。
  * Cancel the current sync and reset all runtime states.
  */
-export function cancelSync(plugin: FastSync): void {
+function saveCancelledHashes(plugin: FastSync): Promise<boolean> {
+  const state = plugin.syncState;
+  const saving = (plugin.fileHashManager?.flushVerified() ?? Promise.resolve()).then(() => {
+    if (state.cancellationCheckpoint === saving) state.cancellationCheckpoint = null;
+    return true;
+  }, error => {
+    dumpError("Could not save confirmed hashes after cancellation", error);
+    showSyncNotice($("ui.status.cancelled_hash_save_failed"));
+    return false;
+  });
+  state.cancellationCheckpoint = saving;
+  return saving;
+}
+
+export async function cancelSync(plugin: FastSync): Promise<boolean> {
   if (plugin.syncState.progressCheckIntervalId !== null) {
     window.clearInterval(plugin.syncState.progressCheckIntervalId);
     plugin.syncState.progressCheckIntervalId = null;
   }
 
-  plugin.syncState.activeSyncContext = null;
+  if (plugin.syncState.activeSyncContext) {
+    plugin.syncState.cancelledSyncContexts.add(plugin.syncState.activeSyncContext);
+    plugin.syncState.activeSyncContext = null;
+  }
+  settleAllBatchSendSessionsOnClose();
+  plugin.isSyncRequesting = false;
   plugin.syncTypeCompleteCount = 0;
   plugin.resetSyncTasks();
   plugin.syncPageStateMap.clear();
@@ -1357,8 +1443,7 @@ export function cancelSync(plugin: FastSync): void {
   plugin.localStorageManager.clearPending('pendingUploadHashes');
 
   plugin.progressTracker.forceComplete();
-  plugin.updateStatusBar($("ui.status.cancelled") || "Sync Cancelled");
-  window.setTimeout(() => plugin.updateStatusBar(""), 10000);
+  plugin.isSyncing = false;
 
   // 记录一条“同步取消”的小结日志，供同步日志视图渲染卡片 / Record a "Sync Cancelled" summary log for rendering in the Sync Log View
   const syncType = plugin.syncState.currentSyncType;
@@ -1366,6 +1451,15 @@ export function cancelSync(plugin: FastSync): void {
     syncType,
     hasChanges: false
   });
+
+  const saved = await saveCancelledHashes(plugin);
+  if (isPluginUnloading) return saved;
+  if (!saved) {
+    plugin.updateStatusBar($("ui.status.cancelled_hash_save_failed"));
+    return false;
+  }
+  plugin.updateStatusBar($("ui.status.cancelled") || "Sync Cancelled");
+  window.setTimeout(() => plugin.updateStatusBar(""), 10000);
 
   SyncLogManager.getInstance().addOrUpdateLog({
     id: `summary-${Date.now()}`,
@@ -1376,10 +1470,8 @@ export function cancelSync(plugin: FastSync): void {
     timestamp: Date.now()
   });
 
-  // 确保重置同步状态标志 / Ensure sync state flag is reset
-  plugin.isSyncing = false;
-
   dump("Sync cancelled by user");
+  return true;
 }
 
 
@@ -1414,6 +1506,7 @@ async function sendSyncInBatchesLegacy<T1, T2, T3>(
   const totalBatches = Math.max(1, Math.ceil(maxLen / syncUpChunkNum));
 
   for (let batchIndex = 0; batchIndex < totalBatches; batchIndex++) {
+    if (context && plugin.syncState.cancelledSyncContexts?.has(context)) return;
     const start = batchIndex * syncUpChunkNum;
     const end = start + syncUpChunkNum;
 
@@ -1447,6 +1540,7 @@ async function sendSyncInBatchesLegacy<T1, T2, T3>(
       // 最后批：发送后调用回调，交由原有 SyncEnd 流程完成
       // Final batch: send then invoke callback; existing SyncEnd flow handles completion
       void plugin.websocket.SendMessage(action, payload, undefined, () => {
+        if (context && plugin.syncState.cancelledSyncContexts?.has(context)) return;
         onLastBatchAcked?.();
       });
     }
@@ -1788,6 +1882,7 @@ export const handleRequestSend = async function (plugin: FastSync, syncMode: Syn
 
   // A failed type must remain incomplete; elapsed time cannot turn it into success.
   await Promise.allSettled(jobs);
+  if (noteData.context && plugin.syncState.cancelledSyncContexts?.has(noteData.context)) return;
 
   if (plugin.settings.syncEnabled && shouldSyncNotes) {
     // 将已删除路径加入 pending set，等待 SyncEnd 确认服务端已处理后再从 hashManager 移除

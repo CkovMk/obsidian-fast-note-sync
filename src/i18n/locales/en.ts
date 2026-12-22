@@ -281,6 +281,7 @@ export default {
   "ui.status.timeout_partial": "Sync timed out; some files were not completed and will continue in the next sync cycle",
   "ui.status.failed": "Sync failed",
   "ui.status.cancelled": "Sync cancelled",
+  "ui.status.cancelled_hash_save_failed": "Sync stopped, but confirmed hashes could not be saved. Starting sync again will retry the save.",
   "ui.status.conflict": "Sync conflict detected, forced merge applied. Manual handling required for ${path}.",
   "ui.status.no_connection": "Unable to connect to server, please check network connection",
   "ui.status.config_imported": "Authorization configuration imported",

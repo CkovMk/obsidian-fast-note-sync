@@ -327,6 +327,7 @@ const getPersistedMarker = (store, filePath) => {
   // Run each test group and report results in "English / Chinese" format
   let passedGroups = 0;
   const runGroup = async (index, enTitle, zhTitle, fn) => {
+    operatorFile.clearUploadQueue();
     try {
       await fn();
       passedGroups += 1;
@@ -991,6 +992,7 @@ const getPersistedMarker = (store, filePath) => {
     "写入未动到旧文件时保持原样；用户修改后照常上传",
     async () => {
     for (const restarted of [false, true]) {
+      operatorFile.clearUploadQueue();
       const fx = createFixture({ existing: makeBytes(3 * MiB, 9) });
       if (restarted) {
         fx.store.set("pendingDownloadCommits", marker({ before: { size: 3 * MiB, mtime: 100 } }));

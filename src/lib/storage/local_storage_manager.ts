@@ -82,7 +82,19 @@ export class LocalStorageManager {
      * 设置元数据项
      */
     setMetadata(field: 'lastNoteSyncTime' | 'lastFileSyncTime' | 'lastConfigSyncTime' | 'lastFolderSyncTime' | 'lastSyncSuccessTime' | 'clientName' | 'isInitSync' | 'serverVersion' | 'serverChangelog' | 'serverVersionIsNew' | 'serverVersionNewName' | 'serverVersionNewLink' | 'serverVersionNewChangelogContent' | 'serverVersionChangelogContent' | 'pluginVersionIsNew' | 'pluginVersionNewName' | 'pluginVersionNewLink' | 'pluginVersionNewChangelogContent' | 'pluginVersionChangelogContent' | 'internalExcludes' | 'apiToken' | 'apiUrl' | 'vault' | 'autoRedirectEnabled' | 'wsPreProbeEnabled' | 'serverVersionHistory' | 'pluginVersionHistory', value: unknown): void {
+        const sync = this.plugin.syncState;
+        if (sync?.activeSyncContext && (field === 'lastNoteSyncTime' || field === 'lastFileSyncTime')) {
+            // Per-file timestamps can be newer than the server's inventory snapshot.
+            return;
+        }
         this.write(this.getInternalKey(field), String(value));
+    }
+
+    recordSyncEndCursor(field: 'lastNoteSyncTime' | 'lastFileSyncTime', value: number): void {
+        const sync = this.plugin.syncState;
+        if (sync.activeSyncContext && Number.isFinite(value) && value > 0) {
+            sync.pendingSyncCursors[field] = Math.max(sync.pendingSyncCursors[field] ?? 0, value);
+        }
     }
 
     /**
@@ -153,8 +165,10 @@ export class LocalStorageManager {
      * so stale conflict paths don't ghost-resurrect after a fresh sync.
      */
     clearSyncTime(): void {
-        this.setMetadata('lastNoteSyncTime', 0);
-        this.setMetadata('lastFileSyncTime', 0);
+        // A user reset clears committed cursors, even while a round is staging new ones.
+        this.plugin.syncState.pendingSyncCursors = {};
+        this.write(this.getInternalKey('lastNoteSyncTime'), '0');
+        this.write(this.getInternalKey('lastFileSyncTime'), '0');
         this.setMetadata('lastConfigSyncTime', 0);
         this.setMetadata('lastFolderSyncTime', 0);
         this.setMetadata('isInitSync', false);

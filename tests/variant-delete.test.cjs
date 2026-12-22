@@ -160,7 +160,9 @@ function fixture(options = {}) {
     lastSyncPathDeleted: new Set(),
     app: {
       vault: {
+        adapter: { exists: async (p) => files.has(p) },
         getFileByPath: (p) => files.get(p),
+        getAbstractFileByPath: (p) => files.get(p),
         delete: async (f) => {
           deleted.push(f.path);
           files.delete(f.path);
