@@ -93,6 +93,15 @@ const MAX_DOWNLOAD_RECOVERY_ATTEMPTS = 3
 // 重试计数冷却期（1 天），过期后允许再次尝试恢复下载 / Cooldown before recovery attempts expire (1 day)
 export const DOWNLOAD_RECOVERY_COOLDOWN_MS = 24 * 60 * 60 * 1000
 
+// 写盘被打断后，本地文件的修改时间最多比写入开始晚多久仍算作我们写的残留
+// How long after the write began the leftover of an interrupted write may still have been modified
+const DOWNLOAD_WRITE_WINDOW_MS = 10 * 60 * 1000
+
+interface FileStamp {
+  size: number
+  mtime: number
+}
+
 interface DownloadCommitMeta {
   size: number
   mtime: number
@@ -101,6 +110,10 @@ interface DownloadCommitMeta {
   startedAt: number
   attempts?: number
   lastAttemptAt?: number
+  before?: FileStamp // 写入开始前目标路径上的文件 / The file at the target when the write began
+  intact?: boolean // 写入没有动到该文件 / The write never touched that file
+  leftover?: FileStamp // 被打断的写入留下的残缺文件 / What the interrupted write left behind
+  edited?: FileStamp // 用户之后改过的版本，覆盖前须先另存 / The user's later version, to be kept before overwriting
 }
 
 const downloadCommits = new WeakMap<FastSync, Map<string, string>>()
@@ -232,6 +245,102 @@ export const clearAllDownloadCommits = (plugin: FastSync): void => {
  */
 export const hasPendingDownloadCommit = (plugin: FastSync, path: string): boolean => {
   return getDownloadCommits(plugin).has(normalizePath(path))
+}
+
+// 正在写盘的路径：写入途中的文件状态不代表用户修改 / Paths being written right now; their state says nothing about user edits
+const activeCommitPaths = new WeakMap<FastSync, Set<string>>()
+
+const getActiveCommitPaths = (plugin: FastSync): Set<string> => {
+  let paths = activeCommitPaths.get(plugin)
+  if (!paths) activeCommitPaths.set(plugin, paths = new Set<string>())
+  return paths
+}
+
+const readFileStamp = async (plugin: FastSync, path: string): Promise<FileStamp | undefined> => {
+  const stat = await plugin.app.vault.adapter.stat(path)
+  return stat?.type === "file" ? { size: stat.size, mtime: stat.mtime } : undefined
+}
+
+const sameStamp = (a: FileStamp | undefined, b: FileStamp | undefined): boolean =>
+  a !== undefined && b !== undefined && a.size === b.size && a.mtime === b.mtime
+
+/**
+ * 判断带中断标记的本地文件现在属于谁：
+ * - "none"：没有标记，或写入根本没动到原文件而用户之后改了它（标记随之清除），按普通文件处理；
+ * - "held"：仍是残缺文件或未动过的旧文件，不上传，可以被重新下载覆盖；
+ * - "edited"：残缺文件之后被用户改过或替换，不能直接覆盖，须先另存。
+ * Decide whose content a marked local file holds now:
+ * - "none": no marker, or the write never touched the old file and the user changed it since (the marker
+ *   is dropped); treat it as an ordinary file;
+ * - "held": still the truncated leftover or the untouched old file; never upload it, a new download may
+ *   overwrite it;
+ * - "edited": the user changed or replaced the leftover; it must be saved elsewhere before overwriting.
+ */
+export const inspectDownloadCommit = async (plugin: FastSync, rawPath: string): Promise<"none" | "held" | "edited"> => {
+  const path = normalizePath(rawPath)
+  if (!hasPendingDownloadCommit(plugin, path)) return "none"
+  if (getActiveCommitPaths(plugin).has(path)) return "held"
+  let stamp: FileStamp | undefined
+  try {
+    stamp = await readFileStamp(plugin, path)
+  } catch (e) {
+    dumpError(`Failed to stat interrupted download: ${path}`, e)
+  }
+  // 等待 stat 期间标记可能已变化 / The marker may have changed while waiting for the stat
+  const meta = readDownloadCommit(plugin, path)
+  if (!meta) return hasPendingDownloadCommit(plugin, path) ? "held" : "none"
+  if (!stamp || getActiveCommitPaths(plugin).has(path)) return "held"
+
+  if (sameStamp(stamp, meta.before)) {
+    if (!meta.intact) markDownloadCommit(plugin, path, { ...meta, intact: true })
+    return "held"
+  }
+  if (meta.intact) {
+    clearDownloadCommit(plugin, path)
+    return "none"
+  }
+  if (sameStamp(stamp, meta.leftover)) return "held"
+  if (!meta.leftover) {
+    // 写入时 App 被杀，没来得及记录残留：按大小和时间判断是不是我们写的
+    // The app was killed mid-write, so the leftover was never recorded: judge by size and time
+    const complete = stamp.size === meta.size && Math.abs(stamp.mtime - meta.mtime) < 2000
+    const partial = stamp.size <= meta.size && stamp.mtime >= meta.startedAt - 2000 && stamp.mtime <= meta.startedAt + DOWNLOAD_WRITE_WINDOW_MS
+    if (complete || partial) {
+      markDownloadCommit(plugin, path, { ...meta, leftover: stamp })
+      return "held"
+    }
+  }
+  if (!sameStamp(stamp, meta.edited)) {
+    // 用户动过文件，之前用完的重试次数不再适用 / The user touched the file, so exhausted retries no longer apply
+    const next: DownloadCommitMeta = { ...meta, edited: stamp }
+    delete next.attempts
+    delete next.lastAttemptAt
+    markDownloadCommit(plugin, path, next)
+  }
+  return "edited"
+}
+
+/**
+ * 把用户改过的版本复制为 `<名称>.conflict.<时间>.<扩展名>`（与服务端冲突副本同一命名），失败时抛错，调用方不得覆盖原文件
+ * Copy the user's version to `<name>.conflict.<timestamp>.<ext>` (the server's naming for conflict copies).
+ * Throws on failure; the caller must then not overwrite the file.
+ */
+const keepEditedFile = async (plugin: FastSync, path: string): Promise<void> => {
+  const file = plugin.app.vault.getFileByPath(path)
+  const stamp = await readFileStamp(plugin, path)
+  if (!file || !stamp) throw new Error(`Local version not found, cannot keep it: ${path}`)
+  const dot = path.lastIndexOf(".")
+  const hasExt = dot > path.lastIndexOf("/") + 1
+  const time = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().replace(/\D/g, "").slice(0, 14)
+  const copyPath = `${hasExt ? path.slice(0, dot) : path}.conflict.${time}${hasExt ? path.slice(dot) : ""}`
+  await plugin.app.vault.copy(file, copyPath)
+  const meta = readDownloadCommit(plugin, path)
+  if (meta) {
+    const next: DownloadCommitMeta = { ...meta, leftover: stamp }
+    delete next.edited
+    markDownloadCommit(plugin, path, next)
+  }
+  SyncLogManager.getInstance().addLog('receive', 'FileDownloadRecover', `The local file was changed after an interrupted download; that version was kept as ${copyPath}`, 'success', path)
 }
 
 // 上传中的文件追踪，用于删除时取消上传
@@ -540,7 +649,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
   if (isPathExcluded(file.path, plugin)) return
   // 上次下载写盘被打断，本地文件可能残缺：不上传，等重新下载覆盖
   // The last download write was interrupted and the local file may be truncated: don't upload it
-  if (hasPendingDownloadCommit(plugin, file.path)) {
+  if (hasPendingDownloadCommit(plugin, file.path) && await inspectDownloadCommit(plugin, file.path) !== "none") {
     dump(`Skip file modify: previous download write was interrupted: ${file.path}`)
     return
   }
@@ -1853,7 +1962,7 @@ const ensureParentFolder = async (plugin: FastSync, normalizedPath: string) => {
 const handleFileChunkDownloadComplete = async function (session: FileDownloadSession, plugin: FastSync) {
   const slotKey = session.initialSlotKey || `download_${session.path}`;
   const normalizedPath = normalizePath(session.path)
-  const commit = { marked: false }
+  const commit: { marked: boolean, wrote: boolean, previous?: DownloadCommitMeta | null } = { marked: false, wrote: false }
   try {
     if (isLargeBinarySyncRisk(session.size, plugin)) {
       dump(`Skip assembling large downloaded attachment (${describeBinarySyncLimit(plugin)} limit): ${session.path}`, session.size)
@@ -1903,27 +2012,48 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
 
     await plugin.lockManager.withLock(normalizedPath, async () => {
       assertDownloadCommittable(plugin, session)
+      // 上次残缺文件若已被用户改过，先另存再覆盖；写入没动到的旧文件若被用户改过，则保留用户版本
+      // Keep the user's version of an earlier leftover before overwriting it; if the earlier write never
+      // touched the old file and the user changed it since, the user's file stays.
+      const hadMarker = hasPendingDownloadCommit(plugin, normalizedPath)
+      const state = await inspectDownloadCommit(plugin, normalizedPath)
+      if (hadMarker && state === "none") {
+        const changed = plugin.app.vault.getFileByPath(normalizedPath)
+        if (changed) window.setTimeout(() => { void fileModify(changed, plugin, false) }, 0)
+        throw new Error("Download skipped: local file changed after the interrupted download")
+      }
+      if (state === "edited") await keepEditedFile(plugin, normalizedPath)
+
       plugin.addIgnoredFile(normalizedPath)
       const timeOptions = { ...(session.ctime > 0 && { ctime: session.ctime }), ...(session.mtime > 0 && { mtime: session.mtime }) }
+      commit.previous = readDownloadCommit(plugin, normalizedPath)
+      const before = await readFileStamp(plugin, normalizedPath).catch(() => undefined)
+      // The checks above yield; a local change or cancellation may have won meanwhile.
+      assertDownloadCommittable(plugin, session)
+      getActiveCommitPaths(plugin).add(normalizedPath)
       // 重下同一个版本时沿用已用的重试次数，否则每次重写都会清零，写盘反复被打断时上限永远不会生效
       // Keep the retry count when the same version is written again. Resetting it on every write would mean the
       // limit is never reached for a write that keeps getting interrupted.
-      const previous = readDownloadCommit(plugin, normalizedPath)
+      const previous = commit.previous
       const sameVersion = previous && previous.size === session.size && previous.mtime === session.mtime && (previous.contentHash || "") === (session.contentHash || "")
       markDownloadCommit(plugin, normalizedPath, {
         size: session.size, mtime: session.mtime, ctime: session.ctime, contentHash: session.contentHash || undefined, startedAt: Date.now(),
         ...(sameVersion && { attempts: previous.attempts, lastAttemptAt: previous.lastAttemptAt }),
+        // 残缺文件不能当作完整的旧文件 / A truncated leftover must not count as an intact old file
+        ...(before && (!commit.previous || commit.previous.intact) && { before }),
       })
       commit.marked = true
       try {
         if (completeFile) {
           const file = plugin.app.vault.getFileByPath(normalizedPath)
           if (file) {
+            commit.wrote = true
             await plugin.app.vault.modifyBinary(file, completeFile.buffer as ArrayBuffer, timeOptions)
           } else {
             await ensureParentFolder(plugin, normalizedPath)
             // Folder creation yields; a local create or cancellation may have won meanwhile.
             assertDownloadCommittable(plugin, session)
+            commit.wrote = true
             await plugin.app.vault.createBinary(normalizedPath, completeFile.buffer as ArrayBuffer, timeOptions)
           }
         } else {
@@ -1931,11 +2061,13 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
           if (!first) throw new Error(`Missing downloaded chunk 0`)
           let file = plugin.app.vault.getFileByPath(normalizedPath)
           if (file) {
+            commit.wrote = true
             await plugin.app.vault.modifyBinary(file, first)
           } else {
             await ensureParentFolder(plugin, normalizedPath)
             // Folder creation yields; a local create or cancellation may have won meanwhile.
             assertDownloadCommittable(plugin, session)
+            commit.wrote = true
             await plugin.app.vault.createBinary(normalizedPath, first)
             file = plugin.app.vault.getFileByPath(normalizedPath)
             if (!file) throw new Error(`Created file not found: ${normalizedPath}`)
@@ -1986,10 +2118,9 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
     plugin.recordSyncCompleted('file', session.pageIndex)
   } catch (e) {
     dumpError(`Error completing file download for ${session.path}`, e)
-    // 写盘失败：若目标路径上没有文件，就没有残缺文件需要保护，撤掉标记；否则保留，交给同步结束后的重新下载
-    // Write failed: with no file at the target there is nothing truncated to protect, so drop the marker;
-    // otherwise keep it so the path is downloaded again after the sync round.
-    if (commit.marked && !plugin.app.vault.getFileByPath(normalizedPath)) clearDownloadCommit(plugin, normalizedPath)
+    // 新建时发现目标已存在，说明是本地刚建的文件，我们没有写入 / "Already exists" on create means a local file won; we wrote nothing
+    const wrote = commit.wrote && !/already exists/i.test(e instanceof Error ? e.message : String(e))
+    if (commit.marked) await settleFailedCommit(plugin, normalizedPath, wrote, commit.previous ?? null)
     if (!checkAndNotifyCaseConflict(e, session.path, plugin, 'FileDownload')) {
       SyncLogManager.getInstance().addOrUpdateLog({
         id: session.sessionId,
@@ -2003,8 +2134,32 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
     }
     await cleanupFileDownloadSession(plugin, session, true)
   } finally {
+    getActiveCommitPaths(plugin).delete(normalizedPath)
     plugin.concurrencyLimiter.releaseSlot(slotKey)
   }
+}
+
+/**
+ * 写盘失败后整理标记：还没动笔就恢复原来的标记；目标路径上没有文件，就没有残缺文件需要保护，撤掉标记；
+ * 否则记下现在的文件状态并保留标记，交给同步结束后的重新下载。
+ * Settle the marker after a failed write. Nothing written yet: restore the earlier marker. No file at the
+ * target: nothing truncated to protect, drop it. Otherwise record what is on disk now and keep the marker,
+ * so the path is downloaded again after the sync round and later user changes can be told apart.
+ */
+const settleFailedCommit = async (plugin: FastSync, path: string, wrote: boolean, previous: DownloadCommitMeta | null): Promise<void> => {
+  if (!wrote) {
+    if (previous) markDownloadCommit(plugin, path, previous)
+    else clearDownloadCommit(plugin, path)
+    return
+  }
+  if (!plugin.app.vault.getFileByPath(path)) {
+    clearDownloadCommit(plugin, path)
+    return
+  }
+  const stamp = await readFileStamp(plugin, path).catch(() => undefined)
+  const meta = readDownloadCommit(plugin, path)
+  if (!stamp || !meta) return
+  markDownloadCommit(plugin, path, sameStamp(stamp, meta.before) ? { ...meta, intact: true } : { ...meta, leftover: stamp })
 }
 
 /**
@@ -2022,7 +2177,7 @@ export const recoverInterruptedDownloads = async function (plugin: FastSync): Pr
   for (const path of Array.from(commits.keys())) {
     if (isPluginUnloading || !plugin.settings.syncEnabled) break
     if (Array.from(plugin.fileDownloadSessions.values()).some(s => normalizePath(s.path) === path)) continue
-    const meta = readDownloadCommit(plugin, path)
+    let meta = readDownloadCommit(plugin, path)
     if (!meta) {
       clearDownloadCommit(plugin, path)
       continue
@@ -2043,6 +2198,16 @@ export const recoverInterruptedDownloads = async function (plugin: FastSync): Pr
       dumpError(`Failed to check interrupted download: ${path}`, e)
     }
 
+    const state = await inspectDownloadCommit(plugin, path)
+    if (state === "none") {
+      // 用户改了写入未动过的旧文件：标记已清除，按普通修改上传
+      // The user changed the untouched old file: the marker is gone, upload it as an ordinary change
+      const changed = plugin.app.vault.getFileByPath(path)
+      if (changed) await fileModify(changed, plugin, false)
+      continue
+    }
+    meta = readDownloadCommit(plugin, path) ?? meta
+
     const now = Date.now()
     const prevAttempts = meta.attempts || 0
     // 超过 1 天冷却期后重置尝试计数，让中断下载可以自动重试，同时全程保留保护标记
@@ -2056,6 +2221,13 @@ export const recoverInterruptedDownloads = async function (plugin: FastSync): Pr
       // Still not recovered after several tries: keep the marker (never upload the possibly truncated
       // local file), log once, and allow retrying again after the 1-day cooldown.
       if (attempts === MAX_DOWNLOAD_RECOVERY_ATTEMPTS + 1) {
+        // 下载一直不成功时，用户改过的版本也不能一直滞留在本机：另存后按新文件同步
+        // Do not leave the user's version stranded on this device when the download never succeeds:
+        // save it under a conflict name, which syncs as a new file
+        if (state === "edited") {
+          await keepEditedFile(plugin, path).catch(e => dumpError(`Failed to keep the local version: ${path}`, e))
+          meta = readDownloadCommit(plugin, path) ?? meta
+        }
         markDownloadCommit(plugin, path, { ...meta, attempts, lastAttemptAt: meta.lastAttemptAt ?? now })
         SyncLogManager.getInstance().addLog('receive', 'FileDownloadRecover', `Interrupted download could not be recovered after ${MAX_DOWNLOAD_RECOVERY_ATTEMPTS} tries; the local file is kept and not uploaded`, 'error', path)
       } else if (meta.lastAttemptAt === undefined) {

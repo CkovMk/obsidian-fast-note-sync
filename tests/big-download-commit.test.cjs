@@ -173,6 +173,7 @@ function createFixture({ withAppend = true, existing = null, readonly = false } 
     trash: async (file) => {
       files.delete(file.path);
     },
+    copy: async (file, newPath) => putFile(newPath, file.data.slice(), { mtime: file.stat.mtime }),
     adapter: {
       exists: async (p) => tempFiles.has(p) || files.has(p),
       readBinary: async (p) => tempFiles.get(p).slice().buffer,
@@ -915,10 +916,152 @@ const getPersistedMarker = (store, filePath) => {
     assert.equal(fxB.cachedHashes[0][1], "h1000");
   });
 
-  // 19. 写盘每次都被打断：同一版本累计次数，三次后停止；服务端有新版本时重新计数
-  // Every write is interrupted: attempts add up for the same version and stop at three; a newer version starts over.
+  const conflictCopies = (fx) => [...fx.files.keys()].filter((p) => /^rec\.conflict\.\d{14}\.m4a$/.test(p));
+  const uploads = (fx) => fx.sent.filter((x) => x[0] === "FileUploadCheck").length;
+  // 用户改写文件 / The user rewrites the file
+  const userWrites = (fx, data, mtime) => {
+    const file = fx.files.get("rec.m4a");
+    file.data = data;
+    Object.assign(file.stat, { size: data.byteLength, mtime });
+    return file;
+  };
+  const marker = (patch) => [["rec.m4a", JSON.stringify({ size: 6 * MiB, mtime: 5000, ctime: 1, contentHash: "h" + 6 * MiB, startedAt: 1, ...patch })]];
+
+  // 19. 残缺文件之后被用户替换：恢复下载前先另存用户的版本
+  // The leftover was replaced by the user: the user's version is saved before the recovery overwrites it.
   await runGroup(
     19,
+    "A leftover replaced by the user is saved as a conflict copy before recovery overwrites it",
+    "残缺文件被用户替换后，恢复下载先另存用户版本再覆盖",
+    async () => {
+    const chunks = makeThreeChunks();
+    const fx = createFixture({ existing: makeBytes(3 * MiB, 9) });
+    fx.vault.failAppendAt = 1;
+    await operatorFile.testComplete(await fx.createSession(chunks), fx.plugin);
+    assert.equal(await operatorFile.inspectDownloadCommit(fx.plugin, "rec.m4a"), "held");
+
+    const mine = makeBytes(4 * MiB, 77);
+    await operatorFile.fileModify(userWrites(fx, mine, 9000), fx.plugin, false, true);
+    assert.equal(uploads(fx), 0, "not uploaded over the complete server version");
+    assert.equal(conflictCopies(fx).length, 0, "no copy until something would overwrite the file");
+    assert.equal(await operatorFile.recoverInterruptedDownloads(fx.plugin), 1);
+
+    fx.vault.failAppendAt = undefined;
+    fx.plugin.fileDownloadSessions.clear();
+    await operatorFile.testComplete(await fx.createSession(chunks), fx.plugin);
+    const copies = conflictCopies(fx);
+    assert.equal(copies.length, 1);
+    assert.ok(sameBytes(fx.files.get(copies[0]).data, mine), "the user's bytes survive");
+    assert.ok(sameBytes(fx.files.get("rec.m4a").data, concatChunks(chunks)), "the server version is restored");
+    assert.equal(operatorFile.hasPendingDownloadCommit(fx.plugin, "rec.m4a"), false);
+  });
+
+  // 20. 另存失败时不得覆盖用户版本 / If the copy fails, the user's version must not be overwritten.
+  await runGroup(
+    20,
+    "The user's version is not overwritten when the conflict copy fails",
+    "另存失败时不覆盖用户版本",
+    async () => {
+    const fx = createFixture({ existing: makeBytes(1000, 1) });
+    fx.store.set("pendingDownloadCommits", marker({ leftover: { size: 1000, mtime: 100 } }));
+    const mine = makeBytes(2000, 5);
+    userWrites(fx, mine, 9000);
+    fx.vault.copy = async () => { throw new Error("disk full"); };
+    await operatorFile.testComplete(await fx.createSession(makeThreeChunks()), fx.plugin);
+    assert.ok(sameBytes(fx.files.get("rec.m4a").data, mine));
+    assert.equal(fx.plugin.fileSyncTasks.failed, 1);
+    assert.equal(await operatorFile.inspectDownloadCommit(fx.plugin, "rec.m4a"), "edited", "still protected");
+  });
+
+  // 21. 写入没有动到旧文件：旧文件不上传；用户改过之后按普通修改上传
+  // The write never touched the old file: it is not uploaded, but a later user change is.
+  await runGroup(
+    21,
+    "An untouched old file stays put; once the user changes it, it uploads normally",
+    "写入未动到旧文件时保持原样；用户修改后照常上传",
+    async () => {
+    for (const restarted of [false, true]) {
+      const fx = createFixture({ existing: makeBytes(3 * MiB, 9) });
+      if (restarted) {
+        fx.store.set("pendingDownloadCommits", marker({ before: { size: 3 * MiB, mtime: 100 } }));
+      } else {
+        fx.vault.modifyBinary = async () => { throw new Error("denied"); };
+        await operatorFile.testComplete(await fx.createSession(makeThreeChunks()), fx.plugin);
+      }
+      await operatorFile.fileModify(fx.files.get("rec.m4a"), fx.plugin, false, true);
+      assert.equal(uploads(fx), 0, "the old version is not uploaded");
+      await operatorFile.fileModify(userWrites(fx, makeBytes(3 * MiB, 4), 9000), fx.plugin, false, true);
+      assert.equal(uploads(fx), 1, "the user's change is uploaded");
+      assert.equal(operatorFile.hasPendingDownloadCommit(fx.plugin, "rec.m4a"), false);
+    }
+  });
+
+  // 22. 新建时本地文件抢先出现：不当作我们的残留 / A local file that wins the create is not our leftover.
+  await runGroup(
+    22,
+    "A local file created first is not mistaken for our leftover",
+    "本地文件抢先创建时不误认为残留",
+    async () => {
+    const fx = createFixture();
+    fx.vault.createBinary = async (p) => {
+      fx.putFile(p, makeBytes(500, 3));
+      throw new Error("File already exists.");
+    };
+    await operatorFile.testComplete(await fx.createSession(makeThreeChunks()), fx.plugin);
+    assert.equal(operatorFile.hasPendingDownloadCommit(fx.plugin, "rec.m4a"), false);
+    await operatorFile.fileModify(fx.files.get("rec.m4a"), fx.plugin, false, true);
+    assert.equal(uploads(fx), 1);
+  });
+
+  // 23. 写入时被杀后重启：按大小与时间区分残留和用户文件
+  // Restart after being killed mid-write: size and time tell the leftover from a user file.
+  await runGroup(
+    23,
+    "After a crash, size and time tell our leftover from a user file",
+    "崩溃重启后按大小和时间区分残留与用户文件",
+    async () => {
+    const startedAt = 1_000_000_000;
+    for (const [size, mtime, expected] of [
+      [1000, startedAt + 3000, "held"], // 写了一部分 / partial write
+      [6 * MiB, 5000, "held"], // 实际写完，哈希另行核对 / finished; the hash check decides
+      [7 * MiB, startedAt + 3000, "edited"], // 比服务端版本还大 / larger than the server version
+      [1000, startedAt - 86400000, "edited"], // 拷入的旧文件 / an older file copied in
+      [1000, startedAt + 86400000, "edited"], // 第二天才改的 / changed a day later
+    ]) {
+      const fx = createFixture({ existing: makeBytes(size, 1) });
+      fx.files.get("rec.m4a").stat.mtime = mtime;
+      fx.store.set("pendingDownloadCommits", marker({ startedAt }));
+      assert.equal(await operatorFile.inspectDownloadCommit(fx.plugin, "rec.m4a"), expected, `${size} ${mtime}`);
+    }
+  });
+
+  // 24. 重试用完后用户替换了文件：重新允许下载；仍不成功则另存，不滞留本机
+  // Retries exhausted, then the file is replaced: retries start again; if they fail too, the version is saved.
+  await runGroup(
+    24,
+    "A file replaced after the retries ran out is retried, then saved as a conflict copy",
+    "重试用尽后被替换的文件重新获得重试，仍失败则另存",
+    async () => {
+    const fx = createFixture({ existing: makeBytes(1000, 1) });
+    fx.store.set("pendingDownloadCommits", marker({ leftover: { size: 1000, mtime: 100 }, attempts: 4, lastAttemptAt: Date.now() }));
+    assert.equal(await operatorFile.recoverInterruptedDownloads(fx.plugin), 0, "in cooldown");
+    const mine = makeBytes(2000, 5);
+    userWrites(fx, mine, 9000);
+    for (let i = 0; i < 3; i++) {
+      assert.equal(await operatorFile.recoverInterruptedDownloads(fx.plugin), 1);
+      fx.plugin.fileDownloadSessions.clear();
+    }
+    assert.equal(conflictCopies(fx).length, 0);
+    assert.equal(await operatorFile.recoverInterruptedDownloads(fx.plugin), 0);
+    assert.equal(await operatorFile.recoverInterruptedDownloads(fx.plugin), 0);
+    const copies = conflictCopies(fx);
+    assert.equal(copies.length, 1, "saved once");
+    assert.ok(sameBytes(fx.files.get(copies[0]).data, mine));
+    assert.equal(await operatorFile.inspectDownloadCommit(fx.plugin, "rec.m4a"), "held");
+  // 25. 写盘每次都被打断：同一版本累计次数，三次后停止；服务端有新版本时重新计数
+  // Every write is interrupted: attempts add up for the same version and stop at three; a newer version starts over.
+  await runGroup(
+    25,
     "Retry count survives rewriting the same version and stops at the limit",
     "重写同一版本时保留重试次数，到上限即停",
     async () => {
