@@ -30,6 +30,22 @@ function captureDownloadGuard(plugin: FastSync, path: string): NonNullable<FileD
   return { owner, epoch: downloadEpochs.get(plugin) || 0, file, mtime: file?.stat.mtime, size: file?.stat.size }
 }
 
+// A server rename redirects the running download to the new path. Move its ownership there and compare
+// against the file now at the new path; a session that was already superseded stays superseded.
+function moveDownloadGuard(plugin: FastSync, session: FileDownloadSession, newPath: string): void {
+  const owners = downloadOwners.get(plugin)
+  const guard = session.commitGuard
+  if (guard && owners?.get(session.path) === guard.owner) {
+    owners.delete(session.path)
+    owners.set(newPath, guard.owner)
+    const file = plugin.app.vault.getFileByPath(normalizePath(newPath))
+    guard.file = file
+    guard.mtime = file?.stat.mtime
+    guard.size = file?.stat.size
+  }
+  session.path = newPath
+}
+
 function releaseDownloadOwner(plugin: FastSync, session: FileDownloadSession): void {
   const owners = downloadOwners.get(plugin)
   if (session.commitGuard && owners?.get(session.path) === session.commitGuard.owner) owners.delete(session.path)
@@ -1405,7 +1421,8 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
   }
   const session: FileDownloadSession = {
     commitGuard: tempSession.commitGuard,
-    path: data.path,
+    // The request may have been redirected by a server rename before this reply arrived.
+    path: tempSession.path,
     contentHash: data.contentHash,
     ctime: data.ctime,
     mtime: data.mtime,
@@ -1668,7 +1685,7 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
     dump(`Redirecting active file download session: ${downloadingSession.path} -> ${data.path}`)
     // 重定向活跃下载会话时同步迁移旧路径上的中断标记 / Move any pending marker alongside the redirected session
     moveDownloadCommit(plugin, normalizedOldPath, normalizedNewPath, commitPatch)
-    downloadingSession.path = data.path
+    moveDownloadGuard(plugin, downloadingSession, data.path)
     if (data.contentHash) {
       downloadingSession.contentHash = data.contentHash
     }
