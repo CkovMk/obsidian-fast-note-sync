@@ -19,7 +19,7 @@ vm.runInNewContext(code, { module, exports: module.exports, console,
     : id.includes('remote_path_guard') ? { blockAliasedRemoteMutation: () => false }
     : id.includes('helpers') ? new Proxy({ isPathExcluded: () => false, isLargeBinarySyncRisk: () => false,
         checkAndNotifyCaseConflict: () => false, getPluginDir: () => 'plugin',
-        vaultDelete: (vault, f) => vault.delete(f) }, { get: (t, k) => t[k] ?? noop })
+        vaultDelete: (vault, f) => vault.delete(f), vaultTrash: (vault, f) => vault.trash(f, false) }, { get: (t, k) => t[k] ?? noop })
     : id.includes('sync_log_manager') ? { SyncLogManager: { getInstance: () => ({ addLog: noop }) } }
     : {} });
 const ops = module.exports;
@@ -36,6 +36,7 @@ function fixture(restricted) {
     fileHashManager: { removeFileHash: noop }, concurrencyLimiter: { releaseSlot: noop },
     localStorageManager: { getMetadata: k => k === 'isInitSync' ? true : 0, setMetadata: noop,
       loadPending: () => new Map(), savePending: noop, clearPending: noop },
+    syncState: { pendingFilePushPageIndex: new Map() },
     fileSyncTasks: { failed: 0 }, recordSyncCompleted: (...a) => completed.push(a),
   };
   return { plugin, deleted, modified, completed };

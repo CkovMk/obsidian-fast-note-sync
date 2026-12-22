@@ -34,3 +34,9 @@ export async function nativeFetch(input, init) {
 export async function vaultDelete(vault, file, force) {
   return await vault.delete(file, force);
 }
+
+// Recoverable counterpart of vaultDelete for deletions requested by the server: always the vault's
+// local .trash, independent of the user's own file deletion preference (which may be "permanent").
+export async function vaultTrash(vault, file) {
+  return await vault.trash(file, false);
+}
