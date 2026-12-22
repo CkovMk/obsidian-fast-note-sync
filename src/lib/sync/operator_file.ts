@@ -1226,8 +1226,11 @@ const keepFileForVariantDelete = async (plugin: FastSync, rawPath: string, norma
     ? window.setTimeout(() => controller.abort(), VARIANT_DELETE_LOOKUP_TIMEOUT_MS)
     : undefined
   try {
-    const info = await new HttpApiService(plugin).getFileInfo(normalizedPath, controller?.signal)
-    if (!info || !info.path || info.isRecycle) return false
+    // 不能用 getFileInfo：服务端对已删除的文件也会返回同样的记录，且不带删除标志；列表接口会排除已删除的记录
+    // getFileInfo cannot answer this: the server returns the same record for a deleted file, without any
+    // deletion flag. The list endpoint leaves deleted records out.
+    const files = await new HttpApiService(plugin).getFileList(1, 50, false, normalizedPath, controller?.signal)
+    if (!files?.list?.some(file => file.path === normalizedPath)) return false
     SyncLogManager.getInstance().addLog('receive', 'FileDeleteVariantSkipped', 'Remote delete was for a differently encoded duplicate (NFD/NFC); the canonical file still exists on the server, so the local file is kept', 'success', normalizedPath)
     return true
   } catch (e) {
