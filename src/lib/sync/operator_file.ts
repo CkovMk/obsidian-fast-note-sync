@@ -2,7 +2,7 @@ import { blockAliasedRemoteMutation } from "./remote_path_guard";
 import { TFile, TAbstractFile, normalizePath, Platform } from "obsidian";
 
 import { ReceiveFileSyncUpdateMessage, FileUploadMessage, FileSyncChunkDownloadMessage, FileDownloadSession, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
-import { hashContent, hashArrayBuffer, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, vaultDelete, vaultTrash } from "../utils/helpers";
+import { hashContent, hashArrayBuffer, FILE_HASH_THRESHOLD, FileRangeReader, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, vaultDelete, vaultTrash } from "../utils/helpers";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
 import { HttpApiService } from "../api/http_api_service";
@@ -1059,16 +1059,23 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 
     // 断点续传 checkpoint key，提升到 try 外以便 catch 块中也能清除
     // Resume checkpoint key hoisted outside try so the catch block can also remove it
+    // 大文件不整份读入内存，发送时逐片读取 / Large files are not loaded whole; each chunk is read when it is sent
+    let reader: FileRangeReader | null = null
     try {
       // 延迟到任务排到时才读取文件内容, 减少内存积压
       let content: ArrayBuffer | null = null;
-      try {
-        logMemorySnapshot(`before upload read ${data.path}`)
-        content = await plugin.app.vault.readBinary(file)
-      } catch (e) {
-        dump(`Failed to read file for upload: ${data.path}`, e)
+      const uploadSize = file.stat.size
+      if (uploadSize > FILE_HASH_THRESHOLD) {
+        reader = new FileRangeReader(plugin.app, file.path)
+      } else {
+        try {
+          logMemorySnapshot(`before upload read ${data.path}`)
+          content = await plugin.app.vault.readBinary(file)
+        } catch (e) {
+          dump(`Failed to read file for upload: ${data.path}`, e)
+        }
       }
-      if (!content) {
+      if (!content && !reader) {
         clearUploadTracking(data.path)
         plugin.fileSyncTasks.failed++
         plugin.totalChunksToUpload -= actualTotalChunks
@@ -1118,7 +1125,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
         {
           操作: "文件上传",
           路径: data.path,
-          文件大小: `${(content.byteLength / 1024 / 1024).toFixed(2)} MB`,
+          文件大小: `${((content?.byteLength ?? uploadSize) / 1024 / 1024).toFixed(2)} MB`,
           分片大小: `${(chunkSize / 1024).toFixed(0)} KB`,
           分片数量: actualTotalChunks,
           SessionID: data.sessionId.substring(0, 8) + "...",
@@ -1129,11 +1136,11 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 
       for (let i = startChunkIndex; i < actualTotalChunks; i++) {
         const start = i * chunkSize
-        const end = Math.min(start + chunkSize, content.byteLength)
+        const end = Math.min(start + chunkSize, content?.byteLength ?? uploadSize)
         const length = end - start;
 
         // 使用 Uint8Array 视图代替 slice 拷贝，减少内存翻倍
-        const chunk = new Uint8Array(content, start, length)
+        const chunk = content ? new Uint8Array(content, start, length) : await reader!.read(start, length)
 
         const sessionIdBytes = new TextEncoder().encode(data.sessionId)
         const chunkIndexBytes = new Uint8Array(4)
@@ -1287,6 +1294,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
       plugin.concurrencyLimiter.releaseSlot(data.path);
       plugin.recordSyncCompleted('file', data.pageIndex)
     } finally {
+      reader?.close()
       // 任务结束（完成或取消/失败），移除活跃标记
       // Keep the session mapping until ACK/error, which arrives after the send loop.
       if (activeUploadsMap.get(data.path) === uploadState) activeUploadsMap.delete(data.path);
@@ -1318,6 +1326,18 @@ const skipNotePathAttachmentMessage = (plugin: FastSync, action: string, paths: 
   )
   plugin.recordSyncCompleted('file', pageIndex)
   return true
+}
+
+/** 设置附件的创建与修改时间，内容不变 / Set an attachment's ctime and mtime, leaving its content alone */
+const setAttachmentTimes = async (plugin: FastSync, file: TFile, times: { ctime?: number; mtime?: number }): Promise<void> => {
+  const options = { ...((times.ctime ?? 0) > 0 && { ctime: times.ctime }), ...((times.mtime ?? 0) > 0 && { mtime: times.mtime }) }
+  if (Platform.isMobile) {
+    await plugin.app.vault.modifyBinary(file, await plugin.app.vault.readBinary(file), options)
+  } else {
+    // 桌面端追加空内容即可改时间，不必把整个文件读出再写回
+    // On desktop, appending nothing sets the times without reading and rewriting the whole file
+    await plugin.app.vault.append(file, "", options)
+  }
 }
 
 /**
@@ -1569,10 +1589,9 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
         }
         return
       }
-      const content = await plugin.app.vault.readBinary(file)
       plugin.addIgnoredFile(normalizedPath)
       try {
-        await plugin.app.vault.modifyBinary(file, content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) })
+        await setAttachmentTimes(plugin, file, data)
         // 记录 mtime
         plugin.lastSyncMtime.set(data.path, data.mtime)
         // 更新同步时间
@@ -1940,8 +1959,7 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
             if (isLargeBinarySyncRisk(renamedFile.stat.size, plugin) || (Platform.isMobile && renamedFile.stat.size >= STREAM_COMMIT_MIN_BYTES)) {
               dump(`Skip renamed binary mtime rewrite for large attachment: ${normalizedNewPath}`, renamedFile.stat.size)
             } else {
-              const content = await plugin.app.vault.readBinary(renamedFile)
-              await plugin.app.vault.modifyBinary(renamedFile, content, { ...((data.ctime ?? 0) > 0 && { ctime: data.ctime }), ...((data.mtime ?? 0) > 0 && { mtime: data.mtime }) })
+              await setAttachmentTimes(plugin, renamedFile, data)
             }
           }
         }

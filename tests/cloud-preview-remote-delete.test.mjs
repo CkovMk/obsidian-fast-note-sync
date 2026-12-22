@@ -30,7 +30,7 @@ function fixture(restricted) {
   const plugin = {
     settings: { syncEnabled: true, cloudPreviewEnabled: true, cloudPreviewTypeRestricted: restricted },
     app: { vault: { getFileByPath: () => file, delete: async f => deleted.push(f.path), trash: async f => deleted.push(f.path),
-      readBinary: async () => new ArrayBuffer(1), modifyBinary: async (f, _b, o) => modified.push(o) } },
+      readBinary: async () => new ArrayBuffer(1), append: async (f, _d, o) => modified.push(o) } },
     lockManager: { withLock: async (_k, fn) => fn() },
     addIgnoredFile: noop, removeIgnoredFile: noop, lastSyncPathDeleted: new Set(), lastSyncMtime: new Map(),
     fileHashManager: { removeFileHash: noop }, concurrencyLimiter: { releaseSlot: noop },
