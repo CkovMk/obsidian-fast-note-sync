@@ -840,8 +840,10 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           if (file instanceof TFolder) {
             if (file.path === "/") continue;
             if (isFolderSyncPathExcluded(file.path, plugin)) continue;
-            let mtime = plugin.folderSnapshotManager.getMtime(file.path) || Date.now();
-            if (isLoadLastTime && mtime < Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime")) && plugin.folderSnapshotManager.getMtime(file.path) !== undefined) continue;
+            // 快照里没有的文件夹一律上报，不受本机时钟影响
+            // A folder missing from the snapshot is always reported, whatever the local clock says
+            const mtime = plugin.folderSnapshotManager.getMtime(file.path);
+            if (isLoadLastTime && mtime !== null && mtime < Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime"))) continue;
             folders.push({
               path: file.path,
               pathHash: hashContent(file.path),
@@ -1635,6 +1637,7 @@ export const handleRequestSend = async function (plugin: FastSync, syncMode: Syn
       () => {
         const paths = folderData.folders.map(f => f.path);
         plugin.folderSnapshotManager.setFolderMtimes(paths, Date.now());
+        plugin.syncState.reportedFolderPaths = paths;
       }
     ));
 
