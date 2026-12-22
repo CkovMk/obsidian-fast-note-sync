@@ -524,7 +524,11 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
     plugin.fileHashManager.removeFileHashes(plugin.pendingDeleteNotePaths)
     plugin.pendingDeleteNotePaths.clear()
     // 同步结束，提交本轮同步中可能产生的待确认上传 hash
-    plugin.fileHashManager.setFileHashes(plugin.pendingNoteModifies, (path) => plugin.app.vault.getFileByPath(path)?.stat)
+    plugin.fileHashManager.setFileHashes(plugin.pendingNoteModifies, (path) => {
+      const sent = plugin.syncState.sentNoteStats.get(path)
+      return sent?.hash === plugin.pendingNoteModifies.get(path) ? sent : null
+    })
+    plugin.syncState.sentNoteStats.clear()
     plugin.pendingNoteModifies.clear()
     plugin.localStorageManager.clearPending('pendingNoteModifies')
     // 同步结束，提交扫描阶段计算出的哈希 (Commit hashes calculated during scan)
@@ -1662,6 +1666,7 @@ export const handleRequestSend = async function (plugin: FastSync, syncMode: Syn
       () => {
         for (const note of noteData.notes) {
           plugin.pendingNoteModifies.set(note.path, note.contentHash);
+          plugin.syncState.sentNoteStats.set(note.path, { hash: note.contentHash, mtime: note.mtime, size: note.size });
         }
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
       }

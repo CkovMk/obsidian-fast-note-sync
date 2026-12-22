@@ -25,27 +25,23 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
       const lastSyncMtime = plugin.lastSyncMtime.get(file.path)
 
       // --- 优化：先尝试从缓存获取有效哈希 ---
-      let contentHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
-      let content: string | null = null;
-
-      if (contentHash !== null) {
-        // 如果哈希有效，且与 baseHash 和最后同步时间一致，则拦截
-        if (contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === file.stat.mtime)) {
-          dump(`Note modify intercepted (cache match): ${file.path}`)
-          return
-        }
-      } else {
-        // 缓存失效或不存在，计算新哈希
-        content = await plugin.app.vault.read(file)
-        contentHash = await hashContentAsync(content)
+      const cachedHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+      // 如果哈希有效，且与 baseHash 和最后同步时间一致，则拦截
+      if (cachedHash !== null && cachedHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === file.stat.mtime)) {
+        dump(`Note modify intercepted (cache match): ${file.path}`)
+        return
       }
 
-      if (content === null) content = await plugin.app.vault.read(file)
+      // 服务端照收报上去的哈希，所以必须由实际发送的内容算出，不用缓存值
+      // The server stores the hash it is told, so compute it from the content being sent, not from the cache
+      const { mtime, size } = file.stat
+      const content = await plugin.app.vault.read(file)
+      const contentHash = await hashContentAsync(content)
 
       const data = {
         vault: plugin.settings.vault,
         ctime: getSafeCtime(file.stat),
-        mtime: file.stat.mtime,
+        mtime: mtime,
         path: file.path,
         pathHash: hashContent(file.path),
         content: content,
@@ -60,6 +56,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         // New create supersedes delete intent; clear pending to prevent stale Ack from removing new hash
         plugin.pendingNoteDeleteAcks.delete(file.path)
         plugin.pendingNoteModifies.set(file.path, contentHash)
+        plugin.syncState.sentNoteStats.set(file.path, { hash: contentHash, mtime, size })
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies)
       }
       if (!await plugin.concurrencyLimiter.waitForSlot(file.path)) return
@@ -188,10 +185,16 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
   await plugin.lockManager.withLock(file.path, async () => {
     plugin.addIgnoredFile(file.path)
     try {
+      const { mtime, size } = file.stat
       let contentHash = plugin.fileHashManager.getPathHash(oldfile)
+      // 基准哈希是上次同步的内容；本地若有未同步的修改，就不能和现在的时间、大小配对
+      // The base hash is that of the last synced content; with unsynced local changes it must not be paired
+      // with the current mtime and size
+      let isCurrent = contentHash != null && plugin.fileHashManager.getValidHash(oldfile, mtime, size) === contentHash
       if (contentHash == null) {
         const content: string = await plugin.app.vault.read(file)
         contentHash = await hashContentAsync(content)
+        isCurrent = true
       }
 
       const data = {
@@ -204,7 +207,7 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
 
       // 将重命名信息存入 Map（key 为 newPath），等待服务端 NoteRenameAck 按 path 精确匹配后再更新 hashManager
       // Store rename info in Map (keyed by newPath), update hashManager only after server NoteRenameAck matches by path
-      plugin.pendingNoteRenames.set(file.path, { oldPath: oldfile, newPath: file.path, contentHash })
+      plugin.pendingNoteRenames.set(file.path, { oldPath: oldfile, newPath: file.path, contentHash, mtime: isCurrent ? mtime : 0, size: isCurrent ? size : 0 })
       if (!await plugin.concurrencyLimiter.waitForSlot(file.path, true)) return
       void plugin.websocket.SendMessage("NoteRename", data)
       dump(`Note rename send`, data.path, data.pathHash)
@@ -394,10 +397,10 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
   plugin.addIgnoredFile(file.path)
 
   const baseHash = plugin.fileHashManager.getPathHash(file.path)
-  // 尝试从缓存获取 (Try to get from cache)
-  let contentHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+  // 哈希必须由实际发送的内容算出，不用缓存值 / Hash the content being sent, not the cached value
+  const { mtime, size } = file.stat
   const content = await plugin.app.vault.read(file);
-  if (contentHash === null) contentHash = await hashContentAsync(content);
+  const contentHash = await hashContentAsync(content);
 
   if (content.length === 0) {
     dump(`Empty note upload: ${data.path}`);
@@ -406,7 +409,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
   const sendData = {
     vault: plugin.settings.vault,
     ctime: getSafeCtime(file.stat),
-    mtime: file.stat.mtime,
+    mtime: mtime,
     path: file.path,
     pathHash: hashContent(file.path),
     content: content,
@@ -419,6 +422,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
   // Store hash in pending map; hashManager is written only after NoteModifyAck arrives.
   // Overwrites any stale pending entry left by a previously interrupted noteModify.
   plugin.pendingNoteModifies.set(file.path, contentHash)
+  plugin.syncState.sentNoteStats.set(file.path, { hash: contentHash, mtime, size })
   plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies)
   if (!await plugin.concurrencyLimiter.waitForSlot(file.path)) {
     plugin.removeIgnoredFile(file.path)
@@ -461,7 +465,8 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage, p
           // Server UpdateMtime means content hash matches what client sent; commit pending hash to hashManager
           const pendingHash = plugin.pendingNoteModifies.get(data.path)
           if (pendingHash !== undefined) {
-            plugin.fileHashManager.setFileHash(data.path, pendingHash, data.mtime, file.stat.size)
+            const isCurrent = await hashContentAsync(content) === pendingHash
+            plugin.fileHashManager.setFileHash(data.path, pendingHash, isCurrent ? data.mtime : 0, isCurrent ? file.stat.size : 0)
             plugin.pendingNoteModifies.delete(data.path)
             plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies)
           }
@@ -593,11 +598,15 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
 
           await plugin.app.vault.rename(file, normalizedNewPath)
 
+          // 本地内容可能与服务端不同，相同时才能把服务端的哈希和本地文件配对
+          // The local content may differ from the server's; pair the server's hash with the file only if it matches
+          let isCurrent = false
           // 更新元数据
           if (data.mtime) {
             const renamedFile = plugin.app.vault.getFileByPath(normalizedNewPath)
             if (renamedFile instanceof TFile) {
               const content = await plugin.app.vault.read(renamedFile)
+              isCurrent = await hashContentAsync(content) === data.contentHash
               const options: { ctime?: number; mtime?: number } = {};
               if (data.ctime && data.ctime > 0) options.ctime = data.ctime;
               if (data.mtime && data.mtime > 0) options.mtime = data.mtime;
@@ -608,7 +617,7 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
           // 更新哈希表：移除旧路径，添加新路径
           plugin.fileHashManager.removeFileHash(data.oldPath)
           const renamedFile = plugin.app.vault.getFileByPath(normalizedNewPath)
-          plugin.fileHashManager.setFileHash(data.path, data.contentHash, data.mtime || (renamedFile instanceof TFile ? renamedFile.stat.mtime : 0), renamedFile instanceof TFile ? renamedFile.stat.size : 0)
+          plugin.fileHashManager.setFileHash(data.path, data.contentHash, isCurrent && data.mtime ? data.mtime : 0, isCurrent && renamedFile instanceof TFile ? renamedFile.stat.size : 0)
 
           // 更新同步时间
           if (data.lastTime && data.lastTime > Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime"))) {
@@ -641,11 +650,8 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
           pathHash: data.pathHash,
         }
         void plugin.websocket.SendMessage("NoteRePush", rePushData)
-        if (targetFile instanceof TFile) {
-          plugin.fileHashManager.setFileHash(data.path, data.contentHash, targetFile.stat.mtime, targetFile.stat.size)
-        } else {
-          plugin.fileHashManager.setFileHash(data.path, data.contentHash)
-        }
+        // 本地若有文件，其内容与该哈希不同，不能配对 / A local file, if any, has different content: do not pair it
+        plugin.fileHashManager.setFileHash(data.path, data.contentHash)
       }
     }, { maxRetries: 10, retryInterval: 100 });
   } catch (e) {
@@ -667,9 +673,13 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
   if (data.path) {
     const contentHash = plugin.pendingNoteModifies.get(data.path)
     if (contentHash !== undefined) {
-      // 尝试获取本地文件信息以存入缓存
-      const file = plugin.app.vault.getFileByPath(normalizePath(data.path))
-      plugin.fileHashManager.setFileHash(data.path, contentHash, file?.stat.mtime || 0, file?.stat.size || 0)
+      // 用发送时的时间和大小：等待确认期间文件可能又改了，配错会让新内容被当作已同步，或带着旧哈希上传
+      // Use the mtime and size from sending time: the file may have changed while waiting, and a wrong pair
+      // would make the new content look synced, or send it with the old hash
+      const sent = plugin.syncState.sentNoteStats.get(data.path)
+      const stat = sent?.hash === contentHash ? sent : undefined
+      plugin.fileHashManager.setFileHash(data.path, contentHash, stat?.mtime ?? 0, stat?.size ?? 0)
+      plugin.syncState.sentNoteStats.delete(data.path)
       plugin.pendingNoteModifies.delete(data.path)
       plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies)
     } else {
@@ -695,7 +705,7 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
 // 收到 NoteRenameAck，按 data.path 精确匹配待确认条目并更新 hashManager；老服务端不下发 path 时回退 FIFO
 // Receive NoteRenameAck, match pending entry precisely by data.path and update hashManager; falls back to FIFO when legacy server omits path
 export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
-  let pending: { oldPath: string; newPath: string; contentHash: string } | undefined
+  let pending: { oldPath: string; newPath: string; contentHash: string; mtime: number; size: number } | undefined
   if (data.path) {
     pending = plugin.pendingNoteRenames.get(data.path)
     if (pending) plugin.pendingNoteRenames.delete(data.path)
@@ -710,9 +720,7 @@ export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: 
   }
   if (pending) {
     plugin.fileHashManager.removeFileHash(pending.oldPath)
-    // 重命名 Ack 时，内容哈希未变，尝试获取新路径的文件信息
-    const file = plugin.app.vault.getFileByPath(normalizePath(pending.newPath))
-    plugin.fileHashManager.setFileHash(pending.newPath, pending.contentHash, file?.stat.mtime || 0, file?.stat.size || 0)
+    plugin.fileHashManager.setFileHash(pending.newPath, pending.contentHash, pending.mtime, pending.size)
   }
   if (data.lastTime && data.lastTime > Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime"))) {
     plugin.localStorageManager.setMetadata("lastNoteSyncTime", data.lastTime)

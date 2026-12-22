@@ -152,14 +152,14 @@ export class SyncState {
    * 待确认的文件重命名队列，等待服务端 FileRenameAck 后再更新 hashManager
    * Pending file rename queue, wait for server FileRenameAck before updating hashManager
    */
-  pendingFileRenames: { oldPath: string; newPath: string; contentHash: string }[] = [];
+  pendingFileRenames: { oldPath: string; newPath: string; contentHash: string; mtime: number; size: number }[] = [];
   /**
    * 待确认的笔记重命名映射，key 为 newPath，等待服务端 NoteRenameAck（按 path 精确匹配）后再更新 hashManager；
    * 老服务端不下发 path 时回退 FIFO（按 Map 插入顺序取首个）
    * Pending note rename map keyed by newPath, update hashManager only after server NoteRenameAck
    * (matched precisely by path); falls back to FIFO (first inserted entry) when legacy server omits path
    */
-  pendingNoteRenames: Map<string, { oldPath: string; newPath: string; contentHash: string }> = new Map();
+  pendingNoteRenames: Map<string, { oldPath: string; newPath: string; contentHash: string; mtime: number; size: number }> = new Map();
   /**
    * 待确认的文件上传 hash 映射，等待服务端 FileUploadAck 后再写入 hashManager
    * Pending upload hash map, update hashManager only after server FileUploadAck
@@ -170,6 +170,12 @@ export class SyncState {
    * Pending note upload hash map, update hashManager only after server NoteModifyAck
    */
   pendingNoteModifies = new Map<string, string>();
+  /**
+   * 待确认笔记哈希所对应的修改时间和大小（读取内容之前取得）。确认到达时文件可能又改了，不能用当时的
+   * Mtime and size that belong to a pending note hash, taken before the content was read. By the time the
+   * Ack arrives the file may have changed again, so its current values must not be used
+   */
+  sentNoteStats = new Map<string, { hash: string; mtime: number; size: number }>();
   /** 待服务端 NoteDeleteAck 确认的路径集合 / Paths pending NoteDeleteAck */
   pendingNoteDeleteAcks = new Set<string>();
   /** 待服务端 FileDeleteAck 确认的路径集合 / Paths pending FileDeleteAck */
