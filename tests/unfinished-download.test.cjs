@@ -55,6 +55,7 @@ function fixture(store = new Map(), files = new Map()) {
     getName: () => "v",
     createBinary: async (p, buf, o) => { files.set(p, new TFile(p, buf.byteLength, o?.mtime ?? clock)); },
     modifyBinary: async (f, buf, o) => { Object.assign(f.stat, { size: buf.byteLength }, o); },
+    append: async (f, _text, o) => { Object.assign(f.stat, o); },
     rename: async (f, p) => { files.delete(f.path); f.path = p; files.set(p, f); },
     readBinary: async (f) => new ArrayBuffer(f.stat.size),
     trash: async (f) => { files.delete(f.path); },
@@ -63,7 +64,7 @@ function fixture(store = new Map(), files = new Map()) {
   const plugin = {
     settings: { syncEnabled: true, cloudPreviewEnabled: false, vault: "v" },
     app: { vault, saveLocalStorage: noop },
-    syncState: { activeSyncContext: "c", pendingFilePushPageIndex: new Map() },
+    syncState: { activeSyncContext: "c", pendingFilePushPageIndex: new Map(), announcedUploads: new Map() },
     pendingUploadHashes: new Map(), pendingFileDeleteAcks: new Map(), pendingDeleteFilePaths: new Set(), pendingFileRenames: [],
     fileDownloadSessions: new Map(), lastSyncMtime: new Map(), lastSyncPathDeleted: new Set(), lastSyncPathRenamed: new Set(),
     totalFilesToDownload: 0, downloadedFilesCount: 0, fileSyncTasks: { failed: 0 },

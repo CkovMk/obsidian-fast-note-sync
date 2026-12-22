@@ -2,7 +2,7 @@ import { blockAliasedRemoteMutation } from "./remote_path_guard";
 import { TFile, TAbstractFile, normalizePath, Platform } from "obsidian";
 
 import { ReceiveFileSyncUpdateMessage, FileUploadMessage, FileSyncChunkDownloadMessage, FileDownloadSession, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
-import { hashContent, hashArrayBuffer, FILE_HASH_THRESHOLD, FileRangeReader, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, vaultDelete, vaultTrash } from "../utils/helpers";
+import { hashContent, hashArrayBuffer, FILE_HASH_THRESHOLD, FileRangeReader, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, hashFileWithStat, vaultDelete, vaultTrash } from "../utils/helpers";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
 import { HttpApiService } from "../api/http_api_service";
@@ -751,15 +751,24 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       const lastSyncMtime = plugin.lastSyncMtime.get(file.path)
 
       // --- 优化：先尝试从缓存获取有效哈希 ---
-      let contentHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+      // 大小和时间取自磁盘：TFile.stat 可能还没更新 / Size and mtime come from the disk; TFile.stat may be outdated
+      let stat = await plugin.app.vault.adapter.stat(file.path)
+      if (!stat) {
+        // 重试上传时要让调用方知道失败，否则该项永远不会结算 / A renewed upload must fail visibly, or its item is never settled
+        if (forceCheck) throw new Error(`File not found: ${file.path}`)
+        return
+      }
+      let contentHash = plugin.fileHashManager.getValidHash(file.path, stat.mtime, stat.size);
 
       if (contentHash !== null) {
-        if (!forceCheck && contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === file.stat.mtime)) {
+        if (!forceCheck && contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === stat.mtime)) {
           dump(`File modify intercepted (cache match): ${file.path}`)
           return
         }
       } else {
-        contentHash = await hashFileAsync(plugin.app, file.path);
+        const hashed = await hashFileWithStat(plugin.app, file.path);
+        contentHash = hashed.hash
+        stat = { ...stat, mtime: hashed.mtime, size: hashed.size }
         logMemorySnapshot(`after modify hash ${file.path}`)
       }
 
@@ -768,9 +777,9 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
         path: file.path,
         pathHash: hashContent(file.path),
         contentHash: contentHash,
-        mtime: file.stat.mtime,
+        mtime: stat.mtime,
         ctime: getSafeCtime(file.stat),
-        size: file.stat.size,
+        size: stat.size,
         // 始终传递 baseHash 信息，如果不可用则标记 baseHashMissing
         ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
       }
@@ -780,6 +789,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       // New upload supersedes delete intent; clear pending to prevent stale Ack from removing new hash
       plugin.pendingFileDeleteAcks.delete(file.path)
       plugin.pendingUploadHashes.set(file.path, contentHash)
+      plugin.syncState.announcedUploads.set(file.path, { hash: contentHash, mtime: stat.mtime, size: stat.size })
       plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
       if (!await plugin.concurrencyLimiter.waitForSlot(file.path)) return
       uploadContexts.set(file.path, plugin.syncState.activeSyncContext)
@@ -1059,9 +1069,34 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 
     // 断点续传 checkpoint key，提升到 try 外以便 catch 块中也能清除
     // Resume checkpoint key hoisted outside try so the catch block can also remove it
+    // 服务端记录的是询问时报上去的哈希、大小和时间，内容却在此刻才读取。两者不符时放弃这次上传，重新询问
+    // The server records the hash, size and mtime it was told when it was asked, but the content is only
+    // read now. If they no longer match, drop this upload and ask again.
+    const announced = plugin.syncState.announcedUploads.get(data.path)
+    const matchesAnnounced = async (): Promise<boolean> => {
+      if (!announced) return true
+      const stat = await plugin.app.vault.adapter.stat(file.path)
+      return stat?.size === announced.size && stat.mtime === announced.mtime
+    }
+    const announceAgain = () => {
+      if (uploadState.cancelled) return // 取消方已释放槽位 / The cancellation owner already released the slot
+      dump(`File changed since it was announced, announcing it again: ${data.path}`)
+      try { plugin.app.saveLocalStorage(checkpointKey, null) } catch { /* ignore */ }
+      plugin.syncState.pendingFilePushPageIndex.delete(data.path)
+      clearUploadTracking(data.path)
+      plugin.totalChunksToUpload -= actualTotalChunks
+      plugin.concurrencyLimiter.releaseSlot(data.path)
+      plugin.recordSyncCompleted('file', data.pageIndex)
+      void fileModify(file, plugin).catch(e => dumpError(`Failed to announce changed file: ${data.path}`, e))
+    }
+
     // 大文件不整份读入内存，发送时逐片读取 / Large files are not loaded whole; each chunk is read when it is sent
     let reader: FileRangeReader | null = null
     try {
+      if (!await matchesAnnounced()) {
+        announceAgain()
+        return
+      }
       // 延迟到任务排到时才读取文件内容, 减少内存积压
       let content: ArrayBuffer | null = null;
       const uploadSize = file.stat.size
@@ -1084,14 +1119,23 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
         return;
       }
 
-      const contentHash = await hashFileAsync(plugin.app, file.path)
+      const contentHash = content ? await hashArrayBuffer(content) : await hashFileAsync(plugin.app, file.path)
       logMemorySnapshot(`after upload hash ${data.path}`)
+      if (announced && (contentHash !== announced.hash || !await matchesAnnounced())) {
+        // 缓存的哈希可能有误，先改正，否则重新询问时又会报同一个值 / The cached hash may be wrong; correct it, or the same value is announced again
+        const stat = await plugin.app.vault.adapter.stat(file.path)
+        if (stat?.size === announced.size && stat.mtime === announced.mtime) {
+          plugin.fileHashManager.bulkSetFromScanned(new Map([[data.path, { hash: contentHash, mtime: stat.mtime, size: stat.size }]]))
+        }
+        announceAgain()
+        return
+      }
       // 将 hash 暂存到 pending map，等待服务端 FileUploadAck 后再写入 hashManager
       // Temporarily store hash in pending map, update hashManager only after server FileUploadAck
       plugin.pendingUploadHashes.set(data.path, contentHash)
       plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
       // 记录当前文件的 mtime/size 到缓存，以便后续利用
-      plugin.fileHashManager.setFileHash(data.path, contentHash, file.stat.mtime, file.stat.size)
+      plugin.fileHashManager.setFileHash(data.path, contentHash, announced?.mtime ?? file.stat.mtime, announced?.size ?? file.stat.size)
 
       // 使用外层计算好的 actualTotalChunks
 
@@ -1141,6 +1185,14 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 
         // 使用 Uint8Array 视图代替 slice 拷贝，减少内存翻倍
         const chunk = content ? new Uint8Array(content, start, length) : await reader!.read(start, length)
+
+        // 逐片读取期间文件可能又改了：最后一片不发，服务端就不会存下拼凑的内容
+        // The file may have changed while it was read chunk by chunk: hold back the last chunk, so that the
+        // server does not store a mix of versions
+        if (reader && i === actualTotalChunks - 1 && !await matchesAnnounced()) {
+          announceAgain()
+          return
+        }
 
         const sessionIdBytes = new TextEncoder().encode(data.sessionId)
         const chunkIndexBytes = new Uint8Array(4)
@@ -2463,8 +2515,12 @@ export const receiveFileUploadAck = function (data: { lastTime?: number; path?: 
     uploadContexts.delete(data.path)
     const contentHash = plugin.pendingUploadHashes.get(data.path)
     if (contentHash !== undefined) {
-      const file = plugin.app.vault.getFileByPath(normalizePath(data.path))
-      plugin.fileHashManager.setFileHash(data.path, contentHash, file?.stat.mtime || 0, file?.stat.size || 0)
+      // 用发送时的时间和大小，不用现在的：等待确认期间文件可能又改了，配错会让新内容被当作已同步
+      // Use the mtime and size from when it was sent, not the current ones: the file may have changed while
+      // waiting, and a wrong pair would make the new content look synced
+      const announced = plugin.syncState.announcedUploads.get(data.path)
+      const sent = announced?.hash === contentHash ? announced : undefined
+      plugin.fileHashManager.setFileHash(data.path, contentHash, sent?.mtime ?? 0, sent?.size ?? 0)
       plugin.pendingUploadHashes.delete(data.path)
       plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
     }
@@ -2472,6 +2528,7 @@ export const receiveFileUploadAck = function (data: { lastTime?: number; path?: 
     // The server now holds this device's version; an older unfinished download is obsolete
     forgetDownload(plugin, data.path)
   }
+  if (data.path) plugin.syncState.announcedUploads.delete(data.path)
   // 上传完成，清除断点续传 checkpoint
   // Upload complete, clear resume checkpoint
   if (data.pathHash) {

@@ -1,7 +1,7 @@
 import { TFolder, TFile, normalizePath } from "obsidian";
 
 import { receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, hasPendingDownloadCommit, inspectDownloadCommit, recoverInterruptedDownloads, resetDownloadCommitAttempts, retryUnfinishedDownloads, sweepStalledDownloadSessions } from "./operator_file";
-import { hashContent, hashContentAsync, dump, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileAsync, formatFileSize, yieldToMain, getPluginDir, dumpError } from "../utils/helpers";
+import { hashContent, hashContentAsync, dump, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileAsync, hashFileWithStat, formatFileSize, yieldToMain, getPluginDir, dumpError } from "../utils/helpers";
 import { receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configAllPaths, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck } from "./operator_config";
 import { receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck } from "./operator_note";
 import { SyncMode, SnapFile, SnapFolder, SyncEndData, PathHashFile, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
@@ -539,7 +539,10 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
     plugin.fileHashManager.removeFileHashes(plugin.pendingDeleteFilePaths)
     plugin.pendingDeleteFilePaths.clear()
     // 同步结束，提交本轮同步中可能产生的待确认上传 hash
-    plugin.fileHashManager.setFileHashes(plugin.pendingUploadHashes, (path) => plugin.app.vault.getFileByPath(path)?.stat)
+    plugin.fileHashManager.setFileHashes(plugin.pendingUploadHashes, (path) => {
+      const announced = plugin.syncState.announcedUploads.get(path)
+      return announced?.hash === plugin.pendingUploadHashes.get(path) ? announced : null
+    })
     plugin.pendingUploadHashes.clear()
     plugin.localStorageManager.clearPending('pendingUploadHashes')
     // 同步结束，提交扫描阶段计算出的哈希 (Commit hashes calculated during scan)
@@ -923,6 +926,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               const cachedFileHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
               if (cachedFileHash !== null) {
                 const baseHash = plugin.fileHashManager.getPathHash(file.path);
+                plugin.syncState.announcedUploads.set(file.path, { hash: cachedFileHash, mtime: file.stat.mtime, size: file.stat.size });
                 files.push({
                   path: file.path,
                   pathHash: hashContent(file.path),
@@ -935,14 +939,15 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               } else {
                 if (hashComputeCount >= MAX_HASH_PER_CYCLE) continue;
                 hashComputeCount++;
-                const attPath = file.path, attMtime = file.stat.mtime, attCtime = file.stat.ctime, attSize = file.stat.size;
+                const attPath = file.path, attCtime = file.stat.ctime;
                 await scheduleHashTask(async () => {
                   try {
-                    const contentHash = await Promise.race([
-                      hashFileAsync(plugin.app, attPath),
+                    const { hash: contentHash, mtime: attMtime, size: attSize } = await Promise.race([
+                      hashFileWithStat(plugin.app, attPath),
                       new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error(`Hash timeout`)), 15000))
                     ]);
                     plugin.scannedFileHashes.set(attPath, { hash: contentHash, mtime: attMtime, size: attSize });
+                    plugin.syncState.announcedUploads.set(attPath, { hash: contentHash, mtime: attMtime, size: attSize });
                     const baseHash = plugin.fileHashManager.getPathHash(attPath);
                     files.push({
                       path: attPath,

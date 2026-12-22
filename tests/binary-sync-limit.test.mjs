@@ -72,6 +72,7 @@ test("vault scan queues a 96 MB attachment only when the limit permits it", asyn
       settings: { binarySyncLimitEnabled, attachmentSyncLimit },
       app: { vault: { getAllLoadedFiles: () => list } },
       fileHashManager: { getValidHash: () => "cached", getPathHash: () => null },
+      syncState: { announcedUploads: new Map() },
     });
     return Array.from(files, (file) => file.path);
   }

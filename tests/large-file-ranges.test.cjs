@@ -158,7 +158,7 @@ const appFor = (bytes, extra = {}) => ({
     const plugin = {
       settings: { syncEnabled: true }, frames: [], done,
       app: { ...appFor(content, { getFileByPath: () => file, getName: () => "v", ...vaultExtra }), loadLocalStorage: () => null, saveLocalStorage: noop },
-      syncState: { pendingFilePushPageIndex: new Map() }, pendingUploadHashes: new Map(),
+      syncState: { pendingFilePushPageIndex: new Map(), announcedUploads: new Map() }, pendingUploadHashes: new Map(),
       totalChunksToUpload: 0, uploadedChunksCount: 0, fileSyncTasks: { failed: 0 }, lastSyncMtime: new Map(),
       recordSyncCompleted: () => done.resolve(), addIgnoredFile: noop, removeIgnoredFile: noop,
       lockManager: { withLock: async (_p, fn) => fn() },
@@ -187,6 +187,24 @@ const appFor = (bytes, extra = {}) => ({
     await plugin.done.promise;
     assert.equal(plugin.frames.length, 20);
     assert.ok(received(plugin).equals(Buffer.from(bytes)), `uploaded content is identical: ${name}`);
+  }
+  { // 逐片读取期间文件变化：不发最后一片，改为重新询问 / Changed while it is read: the last chunk is held back and the file is announced again
+    respond = platforms["range with status 200 (desktop)"](bytes);
+    const plugin = pluginFor(bytes);
+    let mtime = 1;
+    const announced = [];
+    plugin.app.vault.adapter.stat = async () => ({ type: "file", size: bytes.length, mtime });
+    plugin.syncState.announcedUploads.set("a.pdf", { hash: await helpers.hashFileAsync(plugin.app, "a.pdf"), mtime: 1, size: bytes.length });
+    plugin.pendingFileDeleteAcks = new Set();
+    Object.assign(plugin.fileHashManager, { getPathHash: () => null, getValidHash: () => null });
+    plugin.websocket.SendMessage = (action, data) => announced.push([action, data.mtime]);
+    const send = plugin.websocket.SendBinary;
+    plugin.websocket.SendBinary = async (...args) => { mtime = 2; return send(...args); };
+    await ops.receiveFileUpload(message, plugin);
+    await plugin.done.promise;
+    for (let i = 0; i < 200 && !announced.length; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(plugin.frames.length, 19);
+    assert.deepEqual(announced, [["FileUploadCheck", 2]]);
   }
   { // 小文件仍一次读入 / Small files are still read at once
     const small = makeFile(2 * MiB + 5);

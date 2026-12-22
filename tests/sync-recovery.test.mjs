@@ -171,7 +171,7 @@ console.log('PASS: queue recovery, mtime ACK release/page attribution/context ro
 }
 {
   Object.assign(helpers, { isLargeBinarySyncRisk: () => false, logMemorySnapshot: noop,
-    hashFileAsync: async () => 'hash', sleep: async () => {}, getSafeCtime: () => 1 });
+    hashFileAsync: async () => 'hash', hashArrayBuffer: async () => 'hash', sleep: async () => {}, getSafeCtime: () => 1 });
   const timers = new Map(); let timerId = 0;
   const fileOps = load('src/lib/sync/operator_file.ts', {}, {
     TextEncoder, window: { setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
@@ -181,8 +181,9 @@ console.log('PASS: queue recovery, mtime ACK release/page attribution/context ro
   const sends = [], completed = [];
   const p = {
     settings: { syncEnabled: true, concurrencyControlEnabled: true, maxConcurrentUploads: 1 },
-    syncState: { activeSyncContext: 'one', pendingFilePushPageIndex: new Map() },
-    app: { vault: { getFileByPath: () => file, getName: () => 'test', readBinary: async () => new Uint8Array([1,2,3]).buffer },
+    syncState: { activeSyncContext: 'one', pendingFilePushPageIndex: new Map(), announcedUploads: new Map() },
+    app: { vault: { getFileByPath: () => file, getName: () => 'test', readBinary: async () => new Uint8Array([1,2,3]).buffer,
+      adapter: { stat: async () => file.stat } },
       loadLocalStorage: noop, saveLocalStorage: noop },
     pendingUploadHashes: new Map(), pendingFileDeleteAcks: new Set(), lastSyncMtime: new Map(),
     fileHashManager: { getPathHash: () => null, getValidHash: () => 'hash', setFileHash: noop },
@@ -229,7 +230,7 @@ console.log('PASS: queue recovery, mtime ACK release/page attribution/context ro
 
 {
   Object.assign(helpers, { isLargeBinarySyncRisk: () => false, logMemorySnapshot: noop,
-    hashFileAsync: async () => 'hash', sleep: async () => {}, getSafeCtime: () => 1 });
+    hashFileAsync: async () => 'hash', hashArrayBuffer: async () => 'hash', sleep: async () => {}, getSafeCtime: () => 1 });
   const timers = new Map(); let timerId = 0;
   const fileOps = load('src/lib/sync/operator_file.ts', {}, {
     TextEncoder, window: { setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
@@ -242,7 +243,7 @@ console.log('PASS: queue recovery, mtime ACK release/page attribution/context ro
   const chunkStarted = new Promise(resolve => { notifyChunkStarted = resolve; });
   const p = {
     settings: { syncEnabled: true, concurrencyControlEnabled: true, maxConcurrentUploads: 1 },
-    syncState: { activeSyncContext: 'delete-test', pendingFilePushPageIndex: new Map() },
+    syncState: { activeSyncContext: 'delete-test', pendingFilePushPageIndex: new Map(), announcedUploads: new Map() },
     app: { vault: { getFileByPath: () => file, getName: () => 'test',
       readBinary: async () => new Uint8Array([1, 2, 3]).buffer },
       loadLocalStorage: () => undefined,

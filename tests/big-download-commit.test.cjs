@@ -43,6 +43,10 @@ const helpers = {
   hashArrayBuffer: async (buf) => "h" + buf.byteLength,
   hashFileAsync: async (app, filePath) =>
     "h" + (app.vault.getFileByPath(filePath)?.data.byteLength ?? 0),
+  hashFileWithStat: async (app, filePath) => {
+    const { mtime, size } = await app.vault.adapter.stat(filePath);
+    return { hash: await helpers.hashFileAsync(app, filePath), mtime, size };
+  },
   hashContent: (p) => "ph:" + p,
   getPluginDir: () => ".plugin",
   logMemorySnapshot: noop,
@@ -227,6 +231,7 @@ function createFixture({ withAppend = true, existing = null, readonly = false } 
     syncState: {
       activeSyncContext: "ctx",
       pendingFilePushPageIndex: new Map(),
+      announcedUploads: new Map(),
     },
     pendingUploadHashes: new Map(),
     pendingDeleteFilePaths: new Set(),

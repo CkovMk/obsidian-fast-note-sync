@@ -166,6 +166,12 @@ export class SyncState {
    */
   pendingUploadHashes = new Map<string, string>();
   /**
+   * 最近一次告诉服务端的附件哈希、修改时间和大小。服务端以此作为记录，上传的内容必须与之相符
+   * What the server was last told about an attachment. It becomes the server's record, so the uploaded
+   * content has to match it
+   */
+  announcedUploads = new Map<string, { hash: string; mtime: number; size: number }>();
+  /**
    * 待确认的笔记上传 hash 映射，等待服务端 NoteModifyAck 后再写入 hashManager
    * Pending note upload hash map, update hashManager only after server NoteModifyAck
    */

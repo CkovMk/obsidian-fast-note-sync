@@ -682,6 +682,24 @@ export const hashFileAsync = async function (app: App, path: string): Promise<st
 }
 
 /**
+ * 计算哈希，并返回与该内容对应的大小和修改时间：读取期间文件有变化就重算，一直在变则抛错。
+ * TFile.stat 可能落后于磁盘，不能拿来和刚读到的内容配对。
+ * Hash a file and return the size and mtime that belong to that content: start again if the file changed
+ * while it was read, throw if it keeps changing. TFile.stat can lag behind the disk and must not be paired
+ * with content that was just read.
+ */
+export const hashFileWithStat = async function (app: App, path: string): Promise<{ hash: string; mtime: number; size: number }> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = await app.vault.adapter.stat(path)
+    if (!before) throw new Error(`File not found: ${path}`)
+    const hash = await hashFileAsync(app, path)
+    const after = await app.vault.adapter.stat(path)
+    if (after && after.mtime === before.mtime && after.size === before.size) return { hash, mtime: after.mtime, size: after.size }
+  }
+  throw new Error(`File keeps changing: ${path}`)
+}
+
+/**
  * 内部统一哈希计算逻辑 (Internal unified hashing logic)
  */
 async function computeRollingHash(view: Uint8Array | null): Promise<string> {
