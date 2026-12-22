@@ -1,6 +1,6 @@
 import { normalizePath } from "obsidian";
 
-import { hashContentAsync, dump, dumpError, configIsPathExcluded, getConfigSyncCustomDirs, showSyncNotice, hashFileAsync, debounce, LocalStateFileMirror } from "../utils/helpers";
+import { hashContentAsync, dump, dumpError, configIsPathExcluded, getConfigSyncCustomDirs, showSyncNotice, hashFileAsync, debounce, LocalStateFileMirror, MIRROR_ONLY, saveMirroredState } from "../utils/helpers";
 import { configAllPaths } from "../sync/operator_config";
 import { $ } from "../../i18n/lang";
 import type FastSync from "../../main";
@@ -282,6 +282,7 @@ export class ConfigHashManager {
     private loadFromStorage(): boolean {
         try {
             let data = this.plugin.app.loadLocalStorage(this.storageKey) as string | null;
+            if (data === MIRROR_ONLY) return false;
 
             // 迁移逻辑：如果新键无数据，按由新到旧依次回溯历史键格式
             if (!data) {
@@ -354,7 +355,7 @@ export class ConfigHashManager {
         }
 
         try {
-            this.plugin.app.saveLocalStorage(this.storageKey, data);
+            saveMirroredState(this.plugin, this.storageKey, data);
         } catch (error) {
             dump("ConfigHashManager: failed to save to localStorage", error);
             const errorMsg = error instanceof Error ? error.message : String(error);

@@ -1,6 +1,6 @@
 import { TFolder } from "obsidian";
 
-import { dump, isFolderSyncPathExcluded, debounce, LocalStateFileMirror } from "../utils/helpers";
+import { dump, isFolderSyncPathExcluded, debounce, LocalStateFileMirror, MIRROR_ONLY, saveMirroredState } from "../utils/helpers";
 import type FastSync from "../../main";
 
 // 对账延迟：初始化后等待若干秒再比对，避开插件刚加载时的启动开销高峰
@@ -233,6 +233,7 @@ export class FolderSnapshotManager {
     private loadFromStorage(): boolean {
         try {
             let data = this.plugin.app.loadLocalStorage(this.storageKey) as string | null;
+            if (data === MIRROR_ONLY) return false;
 
             // 迁移逻辑：如果新键无数据，按由新到旧依次回溯历史键格式
             if (!data) {
@@ -292,7 +293,7 @@ export class FolderSnapshotManager {
         }
 
         try {
-            this.plugin.app.saveLocalStorage(this.storageKey, data);
+            saveMirroredState(this.plugin, this.storageKey, data);
         } catch (error) {
             dump("FolderSnapshotManager: failed to save snapshot", error);
         }

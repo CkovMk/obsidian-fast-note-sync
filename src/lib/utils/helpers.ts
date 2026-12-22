@@ -691,6 +691,24 @@ export function debounce<T extends (...args: unknown[]) => unknown>(func: T, wai
  * =============================================================================
  */
 
+/** localStorage 放不下时留在键上的标记，表示应读镜像文件 / Left under a key whose data did not fit: read the mirror file */
+export const MIRROR_ONLY = "mirror-only";
+
+/**
+ * 写入有镜像文件的状态。Obsidian 的 saveLocalStorage 会吞掉空间不足等异常，旧值则原样留在键上，
+ * 下次启动会被当成最新数据，所以要读回核对；没写进去就换成标记，让启动时改读镜像文件
+ * Save state that also has a mirror file. Obsidian's saveLocalStorage swallows errors such as a full quota and
+ * leaves the old value in place, which the next start would take for current data. So read the value back, and
+ * if it was not stored, leave a marker instead that sends the next start to the mirror file.
+ */
+export const saveMirroredState = (plugin: FastSync, key: string, data: string): void => {
+  plugin.app.saveLocalStorage(key, data);
+  if (plugin.app.loadLocalStorage(key) === data) return;
+  dump(`localStorage could not hold ${key} (${data.length} chars), using its mirror file`);
+  plugin.app.saveLocalStorage(key, null);
+  plugin.app.saveLocalStorage(key, MIRROR_ONLY);
+}
+
 /**
  * 本地状态文件镜像器：把某个纯 localStorage 状态额外镜像一份到 vault 内的文件，
  * 用于移动端 WebView localStorage 被系统清除后的兜底恢复（文件哈希表/配置哈希表/目录快照等）。
