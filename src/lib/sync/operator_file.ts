@@ -174,13 +174,93 @@ const markDownloadCommit = (plugin: FastSync, path: string, meta: DownloadCommit
   persistDownloadCommits(plugin, commits)
 }
 
+// 未完成的下载：增量同步只会收到 lastFileSyncTime 之后的变更，而这个时间在每轮结束时都会推进。下载失败、
+// 断线或 App 被杀之后，服务端不会再次下发同一个文件，因此要在本机记下来，等一轮同步结束后重新请求。
+// Unfinished downloads. An incremental sync only lists changes after lastFileSyncTime, and that time advances
+// at the end of every round. After a failed download, a lost connection or a killed app the server never offers
+// the same file again, so it is remembered here and requested again once a sync round has finished.
+interface UnfinishedDownload {
+  size: number
+  mtime: number
+  ctime: number
+  contentHash: string
+  localSize?: number // 请求时的本地文件，用来判断用户之后有没有改过 / The local file at request time, to detect later user changes
+  localMtime?: number
+  attempts?: number
+  lastAttemptAt?: number
+}
+
+const unfinishedDownloads = new WeakMap<FastSync, Map<string, string>>()
+const unfinishedDownloadTimers = new WeakMap<FastSync, number>()
+const retryingUnfinishedDownloads = new WeakSet<FastSync>()
+
+const getUnfinishedDownloads = (plugin: FastSync): Map<string, string> => {
+  let downloads = unfinishedDownloads.get(plugin)
+  if (!downloads) {
+    try {
+      downloads = plugin.localStorageManager.loadPending('unfinishedDownloads')
+    } catch (e) {
+      dumpError("Failed to load unfinished downloads", e)
+      downloads = new Map<string, string>()
+    }
+    unfinishedDownloads.set(plugin, downloads)
+  }
+  return downloads
+}
+
+// 首次同步会连续登记和注销成千上万个下载，合并为每秒最多写一次
+// An initial sync adds and removes thousands of entries in a row, so write at most once per second
+const persistUnfinishedDownloads = (plugin: FastSync) => {
+  if (unfinishedDownloadTimers.has(plugin)) return
+  unfinishedDownloadTimers.set(plugin, window.setTimeout(() => {
+    unfinishedDownloadTimers.delete(plugin)
+    try {
+      const downloads = getUnfinishedDownloads(plugin)
+      if (downloads.size > 0) plugin.localStorageManager.savePending('unfinishedDownloads', downloads)
+      else plugin.localStorageManager.clearPending('unfinishedDownloads')
+    } catch (e) {
+      dumpError("Failed to persist unfinished downloads", e)
+    }
+  }, 1000))
+}
+
+const rememberDownload = (plugin: FastSync, path: string, info: UnfinishedDownload) => {
+  const normalizedPath = normalizePath(path)
+  const stat = plugin.app.vault.getFileByPath(normalizedPath)?.stat
+  getUnfinishedDownloads(plugin).set(normalizedPath, JSON.stringify({ ...info, localSize: stat?.size, localMtime: stat?.mtime }))
+  persistUnfinishedDownloads(plugin)
+}
+
+const forgetDownload = (plugin: FastSync, path: string) => {
+  if (getUnfinishedDownloads(plugin).delete(normalizePath(path))) persistUnfinishedDownloads(plugin)
+}
+
 /**
- * 清除指定路径的未完成下载写盘标记，并在发生变更时同步持久化
- * Remove the pending download commit marker for a path and persist the change if removed
+ * 路径改名后，把未完成的下载改记到新路径 / After a rename, keep the unfinished download under the new path
  */
-export const clearDownloadCommit = (plugin: FastSync, path: string) => {
+const moveUnfinishedDownload = (plugin: FastSync, oldPath: string, newPath: string) => {
+  const raw = getUnfinishedDownloads(plugin).get(normalizePath(oldPath))
+  if (!raw) return
+  forgetDownload(plugin, oldPath)
+  rememberDownload(plugin, newPath, JSON.parse(raw) as UnfinishedDownload)
+}
+
+/**
+ * 仅清除未完成下载写盘标记，并在发生变更时同步持久化
+ * Remove only the pending download commit marker and persist the change if removed
+ */
+const dropDownloadCommit = (plugin: FastSync, path: string) => {
   const commits = getDownloadCommits(plugin)
   if (commits.delete(normalizePath(path))) persistDownloadCommits(plugin, commits)
+}
+
+/**
+ * 该路径不再需要下载（已完成、已删除或已被取代）：清除写盘标记和未完成下载记录
+ * The path needs no download any more (finished, deleted or superseded): drop its marker and its unfinished download
+ */
+export const clearDownloadCommit = (plugin: FastSync, path: string) => {
+  dropDownloadCommit(plugin, path)
+  forgetDownload(plugin, path)
 }
 
 /**
@@ -229,10 +309,14 @@ export const resetDownloadCommitAttempts = (plugin: FastSync): void => {
 }
 
 /**
- * 清空当前插件实例的全部未完成下载写盘标记（同步清空内存 WeakMap 与 localStorage）
- * Clear all pending download commit markers for this plugin instance (both WeakMap and localStorage)
+ * 清空当前插件实例的全部未完成下载写盘标记与未完成下载记录（同步清空内存 WeakMap 与 localStorage）
+ * Clear all pending download commit markers and unfinished downloads for this plugin instance (both WeakMap and localStorage)
  */
 export const clearAllDownloadCommits = (plugin: FastSync): void => {
+  if (getUnfinishedDownloads(plugin).size > 0) {
+    getUnfinishedDownloads(plugin).clear()
+    persistUnfinishedDownloads(plugin)
+  }
   const commits = getDownloadCommits(plugin)
   if (commits.size === 0) return
   commits.clear()
@@ -865,6 +949,7 @@ export const fileRename = async function (file: TAbstractFile, oldfile: string, 
         // 若旧路径有未完成下载写盘标记，迁移到新路径并跳过对残缺文件计算哈希
         // Move any pending download commit marker to the new path and skip hashing the truncated file
         const movedPendingCommit = moveDownloadCommit(plugin, oldfile, file.path)
+        moveUnfinishedDownload(plugin, oldfile, file.path)
         let contentHash: string | null = null
         if (movedPendingCommit) {
           contentHash = ""
@@ -1230,7 +1315,7 @@ const skipNotePathAttachmentMessage = (plugin: FastSync, action: string, paths: 
 /**
  * 接收服务端文件更新通知 (FileSyncUpdate)
  */
-export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdateMessage, plugin: FastSync) {
+export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdateMessage, plugin: FastSync, retry?: { attempts: number, lastAttemptAt: number }) {
   if (plugin.settings.syncEnabled == false) return
 
   // 服务端推送说明该路径已有新内容，清除可能残留的 deleteAck pending 防止 Ack 删除新 hash
@@ -1266,6 +1351,8 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     }
   }
 
+  rememberDownload(plugin, data.path, { size: data.size, mtime: data.mtime, ctime: data.ctime, contentHash: data.contentHash, ...retry })
+
   // 等待并发槽位，防止大量并发下载导致内存耗尽
   const slotKey = `download_${data.path}`
   if (!await plugin.concurrencyLimiter.waitForSlot(slotKey, false, -10)) return;
@@ -1274,6 +1361,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     // 等待并发槽位时用户可能开启云预览，旧排队任务也必须遵守当前设置。
     if (plugin.settings.cloudPreviewEnabled && (!plugin.settings.cloudPreviewTypeRestricted ||
       FileCloudPreview.isRestrictedType(data.path.substring(data.path.lastIndexOf(".")).toLowerCase()))) {
+      forgetDownload(plugin, data.path);
       plugin.concurrencyLimiter.releaseSlot(slotKey);
       plugin.recordSyncCompleted('file', data.pageIndex);
       return;
@@ -1797,6 +1885,7 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
     dump(`Redirecting active file download session: ${downloadingSession.path} -> ${data.path}`)
     // 重定向活跃下载会话时同步迁移旧路径上的中断标记 / Move any pending marker alongside the redirected session
     moveDownloadCommit(plugin, normalizedOldPath, normalizedNewPath, commitPatch)
+    moveUnfinishedDownload(plugin, normalizedOldPath, normalizedNewPath)
     moveDownloadGuard(plugin, downloadingSession, data.path)
     if (data.contentHash) {
       downloadingSession.contentHash = data.contentHash
@@ -1846,6 +1935,8 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
           }
         }
 
+        // 改完 mtime 之后再转移，否则会被误认为用户改过 / Move it after the mtime rewrite, which would otherwise look like a user change
+        moveUnfinishedDownload(plugin, normalizedOldPath, normalizedNewPath)
         plugin.fileHashManager.removeFileHash(data.oldPath)
         // 旧路径存在中断标记时，不将服务端完整文件哈希误绑到残缺本地文件上，等待恢复下载完成后更新
         // Do not bind the server's complete hash to a possibly truncated file; recovery will update it
@@ -2149,11 +2240,11 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
 const settleFailedCommit = async (plugin: FastSync, path: string, wrote: boolean, previous: DownloadCommitMeta | null): Promise<void> => {
   if (!wrote) {
     if (previous) markDownloadCommit(plugin, path, previous)
-    else clearDownloadCommit(plugin, path)
+    else dropDownloadCommit(plugin, path)
     return
   }
   if (!plugin.app.vault.getFileByPath(path)) {
-    clearDownloadCommit(plugin, path)
+    dropDownloadCommit(plugin, path)
     return
   }
   const stamp = await readFileStamp(plugin, path).catch(() => undefined)
@@ -2254,6 +2345,63 @@ export const recoverInterruptedDownloads = async function (plugin: FastSync): Pr
   return requested
 }
 
+/**
+ * 重新请求之前失败或没下完的附件（同步一轮结束后调用，此时服务端的删除与改名都已处理）
+ * Request again the attachments whose download failed or never finished. Called after a sync round, when the
+ * server's deletions and renames have been applied.
+ */
+export const retryUnfinishedDownloads = async function (plugin: FastSync): Promise<number> {
+  if (plugin.settings.syncEnabled == false || retryingUnfinishedDownloads.has(plugin)) return 0
+  retryingUnfinishedDownloads.add(plugin)
+  let requested = 0
+  try {
+    for (const [path, raw] of Array.from(getUnfinishedDownloads(plugin).entries())) {
+      if (isPluginUnloading || !plugin.settings.syncEnabled) break
+      if (getUnfinishedDownloads(plugin).get(path) !== raw) continue
+      if (Array.from(plugin.fileDownloadSessions.values()).some(s => normalizePath(s.path) === path)) continue
+      // 写盘被打断的文件由 recoverInterruptedDownloads 处理 / Interrupted writes belong to recoverInterruptedDownloads
+      if (hasPendingDownloadCommit(plugin, path)) continue
+      let info: UnfinishedDownload
+      try {
+        info = JSON.parse(raw) as UnfinishedDownload
+      } catch {
+        forgetDownload(plugin, path)
+        continue
+      }
+      // 用户之后改过或删掉了本地文件：以用户的版本为准，由上传流程处理
+      // The user changed or removed the local file since: their version wins and the upload path handles it
+      const stat = plugin.app.vault.getFileByPath(path)?.stat
+      if (stat?.size !== info.localSize || stat?.mtime !== info.localMtime || plugin.pendingUploadHashes.has(path)) {
+        forgetDownload(plugin, path)
+        continue
+      }
+      const now = Date.now()
+      let attempts = info.attempts || 0
+      if (attempts >= MAX_DOWNLOAD_RECOVERY_ATTEMPTS) {
+        if (now - (info.lastAttemptAt || 0) < DOWNLOAD_RECOVERY_COOLDOWN_MS) continue
+        attempts = 0
+      }
+      requested++
+      SyncLogManager.getInstance().addLog('receive', 'FileDownloadRetry', 'An earlier download of this file did not finish; downloading it again', 'success', path)
+      // 先注销：若现在的设置已不需要下载该文件，就不再保留 / Drop it first: it is only kept if the current settings still want the file
+      forgetDownload(plugin, path)
+      await receiveFileSyncUpdate({
+        vault: plugin.settings.vault,
+        path,
+        pathHash: hashContent(path),
+        contentHash: info.contentHash,
+        size: info.size,
+        mtime: info.mtime,
+        ctime: info.ctime,
+        lastTime: 0,
+      }, plugin, { attempts: attempts + 1, lastAttemptAt: now })
+    }
+  } finally {
+    retryingUnfinishedDownloads.delete(plugin)
+  }
+  return requested
+}
+
 // 收到 FileRenameAck，服务端确认后更新 hashManager（FIFO 出队）并更新 lastFileSyncTime
 // Receive FileRenameAck, update hashManager after server confirmation (FIFO dequeue) and update lastFileSyncTime
 export const receiveFileRenameAck = function (data: { lastTime?: number }, plugin: FastSync) {
@@ -2292,6 +2440,9 @@ export const receiveFileUploadAck = function (data: { lastTime?: number; path?: 
       plugin.pendingUploadHashes.delete(data.path)
       plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes)
     }
+    // 服务端现在保存的是本机版本，之前没下完的旧版本不再需要
+    // The server now holds this device's version; an older unfinished download is obsolete
+    forgetDownload(plugin, data.path)
   }
   // 上传完成，清除断点续传 checkpoint
   // Upload complete, clear resume checkpoint

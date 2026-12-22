@@ -1058,6 +1058,8 @@ const getPersistedMarker = (store, filePath) => {
     assert.equal(copies.length, 1, "saved once");
     assert.ok(sameBytes(fx.files.get(copies[0]).data, mine));
     assert.equal(await operatorFile.inspectDownloadCommit(fx.plugin, "rec.m4a"), "held");
+  });
+
   // 25. 写盘每次都被打断：同一版本累计次数，三次后停止；服务端有新版本时重新计数
   // Every write is interrupted: attempts add up for the same version and stop at three; a newer version starts over.
   await runGroup(
